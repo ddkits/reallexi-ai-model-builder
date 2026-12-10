@@ -1,6 +1,6 @@
 # Reallexi AI Model Builder Public Package
 
-[![Version](https://img.shields.io/badge/version-1.4.28-blue)](package.json)
+[![Version](https://img.shields.io/badge/version-1.4.29-blue)](package.json)
 [![License](https://img.shields.io/badge/license-Apache--2.0-informational)](LICENSE)
 [![Guidelines site](https://img.shields.io/badge/guidelines-llm.reallexi.io-6d28d9)](https://llm.reallexi.io)
 
@@ -49,14 +49,19 @@ follow the release defaults. Keep any image tags you intentionally pin.
 
 ### Model Surgery
 
-The free community extension expands and optionally heals supported Llama and
-Qwen2 checkpoints. Open **Extensions → Model Surgery** to create one.
+The free community extension expands and optionally heals supported Llama,
+Qwen2, and Phi-3 checkpoints. Smart resource planning uses available memory
+and local storage so a workstation can handle larger supported checkpoints.
+Open **Extensions → Model Surgery** to create one.
 In **Trained Models**, filter to **Model Surgery**, select an expanded or
 healed checkpoint, and choose **Use for training**. The model library supports
 search by name or run ID and sorting by date or name. See the
 [Model Surgery guide](docs/MODEL_SURGERY.md) for the full workflow.
 
-A recent local Phi-3 verification expanded a 3.836B checkpoint to 3.937B and passed its initial output check. The estimated expansion RAM fell from 24.47 GiB to 5.43 GiB. The upcoming runtime update brings smart resource planning to expansion and full-model training on supported workstations.
+A local Phi-3 verification expanded a 3.836B checkpoint to 3.937B and passed its
+initial output check. The estimated expansion RAM fell from 24.47 GiB to
+5.43 GiB. Smart resource planning for expansion and full-model training on
+supported workstations ships in this release.
 
 ### Models and storage
 
@@ -67,11 +72,30 @@ storage and related datasets before permanent deletion. See the
 
 Approved installers receive the runtime through controlled package systems:
 
-* Docker/OCI images: `ghcr.io/ddkits/ai-model-builder-backend:1.4.28` and `ghcr.io/ddkits/ai-model-builder-frontend:1.4.28`
-* npm/GitHub Packages: `@ddkits/ai-model-builder-core-private@1.4.28`
+* Docker/OCI images: `ghcr.io/ddkits/ai-model-builder-backend:1.4.29` and `ghcr.io/ddkits/ai-model-builder-frontend:1.4.29`
+* npm/GitHub Packages: `@ddkits/ai-model-builder-core-private@1.4.29`
 
 See [Core Access](docs/CORE_DISTRIBUTION_GITHUB.md) for authentication and
 troubleshooting.
+
+## Governance And The Reallexi Ethics Rules Group
+
+Every trained text and code model is governed, and nothing ships unapproved:
+
+* **Reallexi Ethics rules group.** Each model trains under it, and it overrides
+  every other rule the model carries. Model owners cannot remove the mandatory
+  rules; optional rules can be removed per training job.
+* **Inspection of the base model's own rules.** Chat-template system prompts,
+  model-card ethics sections, use policies, licenses and token filters are
+  listed with file and line, and each one can be kept or removed.
+* **Governance workspace.** Each policy and each model is approved with an
+  audit trail. Publishing, download, export and prompt API serving stay
+  blocked until both approvals stand. A verified local admin can add and edit
+  rules and approve or suspend extensions.
+* **Owner control.** The installation owner decides which rules are locked
+  with `REALLEXI_ETHICS_LOCKED_RULES` in `.env`.
+
+See the [Governance overview](https://llm.reallexi.io/#governance).
 
 ## Automatic Phased Training
 

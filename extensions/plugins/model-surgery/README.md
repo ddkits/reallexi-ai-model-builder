@@ -12,7 +12,8 @@ metadata only and supports explicit mounted-folder scans. The page also supports
 inspection, whole-layer expansion without a fixed size ceiling, raw-text
 continual pre-training, held-out loss comparisons, prompt samples, cancellation,
 and verified checkpoint history. Supported recipes are standard unquantized
-Llama and Qwen2 causal text models in SafeTensors format.
+Llama, Qwen2, and Phi-3 causal text models in SafeTensors format with full
+attention across the configured context.
 
 See the [complete guide](../../../docs/MODEL_SURGERY.md) and
 [wiki](../../../docs/wiki/Model-Surgery.md).

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 'use strict';
 const $ = (id) => document.getElementById(id);
-const state = { connected: false, jobs: [], plan: null, healPlan: null, busy: false, library: null, selectedModel: null, step: 'plan', website: null, websitePolling: false };
+const state = { connected: false, jobs: [], parents: [], plan: null, combinedPlan: null, healPlan: null, busy: false, library: null, selectedModel: null, step: 'plan', website: null, websitePolling: false, probeJobId: null };
 const pending = new Map();
 const count = (n) => Number(n).toLocaleString('en-US');
 const size = (n) => Number(n) >= 1e9 ? `${(Number(n) / 1e9).toFixed(3)}B` : Number(n) >= 1e6 ? `${(Number(n) / 1e6).toFixed(2)}M` : count(n);
 const checkpointName = (job) => job.evidence?.model_name || `Lexi ${size(job.evidence?.expanded_parameters || 0)}`;
 const isHealed = (job) => job.evidence?.status === 'trained_needs_quality_review' || job.operation === 'heal';
+const hasVisibleCompletion = (text) => /[^\s\p{C}]/u.test(text || '');
+const visibleCompletion = (text) => hasVisibleCompletion(text) ? text : 'The model generated no visible text.';
 const autoHealEnabled = () => Boolean($('heal-after-expand')?.checked);
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -32,7 +34,7 @@ window.addEventListener('message', (event) => {
   if (!task) return;
   clearTimeout(task.timer); pending.delete(event.data.requestId);
   const result = event.data.result;
-  if (!event.data.ok || result?.status === 'error') task.reject(new Error(event.data.error || result?.error || 'The operation failed.'));
+  if (!event.data.ok || result?.status === 'error') task.reject(new Error(String(event.data.error || result?.error || 'The operation failed.').replace(/^ValueError:\s*/, '')));
   else task.resolve(result?.output ?? result);
 });
 async function action(work) {
@@ -52,10 +54,8 @@ function view(step) {
 }
 document.querySelectorAll('[data-step]').forEach((button) => button.addEventListener('click', () => view(button.dataset.step)));
 function expansion() {
-  const request = { operation: 'expand', source: $('source').value.trim(), revision: $('revision').value.trim() || 'main',
+  return { operation: 'expand', source: $('source').value.trim(), revision: $('revision').value.trim() || 'main',
     first: $('first').value, count: $('count').value, copies: $('copies').value, initialization: $('initialization').value };
-  if (autoHealEnabled()) request.healing_recipe = healingRecipe();
-  return request;
 }
 function healingRecipe() {
   return { train_file: $('train-file').value.trim(), eval_file: $('eval-file').value.trim(),
@@ -64,29 +64,44 @@ function healingRecipe() {
     data_rights_confirmed: $('rights').checked };
 }
 function healing() { return { operation: 'heal', parent_id: $('heal-parent').value, ...healingRecipe() }; }
-function invalidateExpansion() { state.plan = null; $('plan-results').hidden = true; }
+function invalidateCombinedPlan() {
+  state.combinedPlan = null;
+  $('combined-readiness').hidden = true;
+}
+function invalidateExpansion() {
+  state.plan = null;
+  $('plan-results').hidden = true;
+  invalidateCombinedPlan();
+}
 function healingRecipeChanged() {
   state.healPlan = null; $('heal-results').hidden = true;
-  if (autoHealEnabled()) invalidateExpansion();
+  invalidateCombinedPlan();
 }
-function expansionDescription() {
-  return autoHealEnabled()
-    ? 'Review both stages. Training starts automatically after the expanded checkpoint is verified.'
-    : 'Expansion saves a new checkpoint. You can heal it from Run history.';
+function completeHealingRecipe() {
+  const recipe = healingRecipe();
+  return recipe.train_file && recipe.eval_file && recipe.data_rights_confirmed ? recipe : null;
 }
 function active() { return state.jobs.find((job) => ['queued', 'running'].includes(job.status)); }
 function updateButtons() {
-  $('expand').textContent = autoHealEnabled() ? 'Expand & train' : 'Start expansion';
-  const description = $('expansion-description');
-  if (description) description.textContent = expansionDescription();
   $('expand').disabled = state.busy || Boolean(active()) || !state.plan?.plan.ready;
   $('expand').disabled ||= Boolean(state.selectedModel && !state.selectedModel.eligible);
+  const combined = autoHealEnabled();
+  const healingReady = Boolean(completeHealingRecipe());
+  $('configure-auto-heal').hidden = !combined;
+  $('combined-expansion').hidden = !combined;
+  const healingStatus = $('optional-healing-status');
+  healingStatus.textContent = combined && !healingReady
+    ? 'To run both stages together, add training text, separate evaluation text, and confirm data rights in Heal. Expand only is available from the model preview.'
+    : '';
+  healingStatus.hidden = !healingStatus.textContent;
+  $('expand-and-heal').disabled = $('expand').disabled || !healingReady;
+  $('expand-and-heal').textContent = state.combinedPlan?.plan.ready ? 'Expand & train' : 'Check expansion & healing';
   $('heal').disabled = state.busy || Boolean(active()) || !state.healPlan?.plan.ready;
   $('connect').disabled = state.busy;
   for (const id of ['inspect','refresh']) $(id).disabled = state.busy || !state.connected;
   $('inspect').disabled ||= Boolean(state.selectedModel && !state.selectedModel.eligible);
   for (const id of ['refresh-models','scan-models','model-search','source-model']) $(id).disabled = state.busy || !state.connected;
-  document.querySelector('#heal-form button[type=submit]').disabled = state.busy || !state.connected;
+  document.querySelector('#heal-form button[type=submit]').disabled = state.busy || !state.connected || !$('heal-parent').value;
   document.querySelector('#probe-form button[type=submit]').disabled = state.busy || !state.connected || Boolean(active());
   for (const prefix of ['train','eval']) $(`${prefix}-upload`).disabled = state.busy || !state.connected;
   $('revision').disabled = state.busy || Boolean(state.selectedModel);
@@ -102,7 +117,7 @@ function nextAction() {
   let title = 'Connect to begin', detail = 'Unlock Plugin Admin above, then connect to your local workspace.', label = 'Connect to start';
   let run = () => $('connect').click(), disabled = state.busy;
   const choose = () => { view('plan'); $('source-model').scrollIntoView({block:'center'}); ($('source-model').options.length > 1 ? $('source-model') : $('source')).focus(); };
-  const checkpoint = state.jobs.find((job) => job.status === 'completed' && job.operation !== 'probe');
+  const checkpoint = state.parents[0];
   if (state.connected) {
     if (state.step === 'plan') {
       if (state.selectedModel && !state.selectedModel.eligible) {
@@ -114,9 +129,13 @@ function nextAction() {
       } else {
         const plan = state.plan.plan;
         title = plan.ready ? 'Ready to create the larger checkpoint' : 'Expansion is blocked';
-        detail = plan.ready ? `${size(plan.original_parameters)} → ${size(plan.expanded_parameters)} parameters. ${expansionDescription()}` : plan.blockers.join(' ');
+        detail = plan.ready ? `${size(plan.original_parameters)} → ${size(plan.expanded_parameters)} parameters. Use Expand only to create a verified checkpoint.` : plan.blockers.join(' ');
         label = $('expand').textContent; disabled ||= $('expand').disabled; run = () => $('expand').click();
       }
+    } else if (state.step === 'heal' && !checkpoint) {
+      title = 'Complete an expansion to unlock healing';
+      detail = 'Choose a source in Plan & expand and create a checkpoint. It will appear here after verification.';
+      label = 'Plan & expand'; run = choose;
     } else if (state.step === 'heal' && checkpoint) {
       title = state.healPlan ? 'Next: start continual pre-training' : 'Next: prepare healing';
       detail = state.healPlan ? (state.healPlan.plan.ready ? 'Resources checked. Training creates another checkpoint.' : state.healPlan.plan.blockers.join(' ')) : 'Select a checkpoint, training text, separate evaluation text, and confirm data rights.';
@@ -133,6 +152,10 @@ function nextAction() {
       }
     } else if (state.step === 'review' && checkpoint) {
       title = 'Next: test the checkpoint'; detail = 'Select a verified checkpoint and enter a representative prompt.'; label = 'Run prompt test'; run = () => $('probe-form').requestSubmit();
+      if (state.jobs.some((job) => job.id === state.probeJobId && job.status === 'completed')) {
+        title = 'Prompt test complete'; detail = 'The answer is above the form and saved in Run history.';
+        label = 'Test another prompt'; run = () => $('prompt').focus();
+      }
     } else if (state.step === 'history' && checkpoint) {
       const healed = isHealed(checkpoint);
       title = healed ? 'Next: evaluate the healed model' : 'Expansion complete. Next: healing';
@@ -155,6 +178,9 @@ function nextAction() {
 function readiness(target, plan) {
   target.replaceChildren();
   target.append(element('div', plan.ready ? `Resources fit the estimate. Approximately ${Number(plan.estimated_ram_gb).toFixed(2)} GiB RAM${plan.estimated_training_gb ? `; ${plan.estimated_training_gb.toFixed(2)} GiB training memory` : ''}${plan.estimated_disk_gb ? `; ${plan.estimated_disk_gb.toFixed(2)} GiB output disk` : ''}.${plan.ram_headroom_included ? ` The RAM estimate already includes headroom; ${Number(plan.resources.memory_available_gb).toFixed(2)} GiB is available now.` : ''} The worker checks again before loading.` : plan.blockers.join(' '), plan.ready ? 'ready' : 'blocked'));
+  if (plan.memory_strategy === 'streamed-safetensors') {
+    target.append(element('p', `Expansion writes one shard at a time at the source weight precision. Verification can use up to ${plan.verification_vram_gb.toFixed(2)} GiB GPU memory and ${plan.verification_cpu_gb.toFixed(2)} GiB CPU RAM for resident weights. The disk estimate includes any offload reserve.`));
+  }
   if (plan.smart_phases) {
     const memory = plan.resources;
     target.append(element('p', `Smart phases: ${plan.options.optimizer} on ${plan.options.device}. Requested training scope is preserved. Runtime RAM: ${Number(memory.memory_available_gb).toFixed(2)} GiB free / ${Number(memory.memory_total_gb || 0).toFixed(2)} GiB total. GPU VRAM: ${Number(plan.available_accelerator_gb).toFixed(2)} GiB free / ${Number(plan.total_accelerator_gb).toFixed(2)} GiB total. These are separate memory pools.`));
@@ -162,10 +188,8 @@ function readiness(target, plan) {
   }
 }
 async function inspect() {
+  invalidateCombinedPlan();
   const input = expansion();
-  if (input.healing_recipe && (!input.healing_recipe.train_file || !input.healing_recipe.eval_file || !input.healing_recipe.data_rights_confirmed)) {
-    throw new Error('Set training text, separate evaluation text, and confirm data rights on the Heal tab.');
-  }
   const reviewed = await request('preflight', 'POST', input);
   if (JSON.stringify(input) !== JSON.stringify(expansion())) throw new Error('The recipe changed while checking it. Check the current architecture again.');
   state.plan = {...reviewed, input};
@@ -175,13 +199,13 @@ async function inspect() {
     const tile = element('div', undefined, 'metric'); tile.append(element('strong', value), element('span', label)); $('size-metrics').append(tile);
   }
   $('layer-description').textContent = `${plan.source_layers} source layers + (${plan.count} layer(s) per block × ${plan.copies} extra copies) = ${plan.expanded_layers} layers. Copy from position ${plan.first}–${plan.first + plan.count - 1}, after the original block. Add ${count(plan.added_parameters)} independent parameters. Exact total: ${count(plan.expanded_parameters)}.${state.selectedModel ? ' Using the selected local checkpoint.' : ` Resolved revision: ${plan.revision}.`}`;
-  readiness($('plan-readiness'), plan.healing ? {...plan.healing, ready: plan.ready, blockers: plan.blockers} : plan);
-  if (plan.healing) $('plan-readiness').append(element('p', `Automatic healing: ${plan.healing.options.steps} steps · ${plan.healing.options.train_scope === 'full' ? 'all parameters' : 'inserted layers'} · ${plan.healing.options.sequence_length} tokens per block.`));
+  readiness($('plan-readiness'), plan);
   $('expansion-action').scrollIntoView({block:'center', behavior:'smooth'});
 }
 $('plan-form').addEventListener('submit', (event) => { event.preventDefault(); action(inspect); });
 $('plan-form').addEventListener('input', (event) => {
   if (['model-search','scan-directory'].includes(event.target.id)) return;
+  if (event.target.id === 'heal-after-expand') { invalidateCombinedPlan(); updateButtons(); return; }
   if (event.target.id === 'source') { state.selectedModel = null; $('source-model').value = ''; $('selected-model').hidden = true; }
   invalidateExpansion(); updateButtons();
 });
@@ -192,20 +216,20 @@ $('plan-form').addEventListener('invalid', (event) => { const details = event.ta
 $('initialization').addEventListener('change', () => {
   $('initialization-help').textContent = $('initialization').value === 'identity'
     ? 'Recommended: identity mode makes the added layers initially pass information through without changing the source probe output. The worker checks this. Train and evaluate afterward to make the added capacity useful.'
-    : 'Copy mode applies the copied layers at their new positions with the original weights. This can change outputs immediately. Use it for depth-stacking experiments, followed by healing and evaluation.';
+    : 'Copy mode can change outputs immediately. Model Surgery checks generation against the source before it publishes the expansion.';
 });
 document.querySelectorAll('[data-growth]').forEach((button) => button.addEventListener('click', () => action(async () => {
   if (!state.plan) throw new Error('Inspect your model first.');
   const depth = state.plan.plan.source_layers;
   $('first').value = Math.floor(depth / 2); $('count').value = 1;
   $('copies').value = Math.max(1, Math.ceil(depth * Number(button.dataset.growth)));
-  state.plan = null; await inspect();
+  invalidateExpansion(); await inspect();
 })));
 $('middle').addEventListener('click', () => action(async () => {
   if (!state.plan) throw new Error('Check the architecture first.');
   const depth = state.plan.plan.source_layers;
   $('first').value = Math.floor(depth / 3); $('count').value = Math.max(1, Math.floor(depth / 3)); $('copies').value = 1;
-  state.plan = null; await inspect();
+  invalidateExpansion(); await inspect();
 }));
 $('target').addEventListener('click', () => action(async () => {
   const plan = state.plan?.plan, target = Number($('target-size').value) * 1e9;
@@ -214,23 +238,32 @@ $('target').addEventListener('click', () => action(async () => {
   $('first').value = Math.floor(plan.source_layers / 2); $('count').value = 1;
   const copies = Math.ceil((target - plan.original_parameters) / perLayer);
   if (!Number.isSafeInteger(copies)) throw new Error('The layer count cannot be represented accurately by this browser.');
-  $('copies').value = copies; state.plan = null; await inspect();
+  $('copies').value = copies; invalidateExpansion(); await inspect();
 }));
 async function refresh() {
-  const result = await request('jobs'); state.jobs = result.jobs; renderJobs(); updateParents(); updateButtons();
+  const result = await request('jobs'); updateRunCatalog(result);
 }
 async function connect() {
-  const result = await request('catalog'); state.connected = true; state.jobs = result.jobs;
+  const result = await request('catalog'); state.connected = true; updateRunCatalog(result);
   state.library = result.model_library || { models: [], roots: [], warnings: [] }; renderModels();
   $('connection-state').textContent = `Connected locally · ${Number(result.resources.memory_available_gb).toFixed(1)} GiB RAM available · ${Number(result.resources.disk_free_gb).toFixed(1)} GiB disk free`;
   const selected = $('device').value; $('device').replaceChildren(new Option('CPU', 'cpu'));
   for (const accelerator of result.resources.accelerators || []) if (accelerator.usable && accelerator.torch_device?.startsWith('cuda:')) $('device').add(new Option(`${accelerator.name} (${accelerator.torch_device})`, accelerator.torch_device));
   if ([...$('device').options].some((option) => option.value === selected)) $('device').value = selected;
-  renderJobs(); updateParents();
   if (result.website_dataset && $('website-build')) {
     state.website = result.website_dataset; renderWebsite();
-    if (state.website.status === 'completed' && !$('train-file').value && !$('eval-file').value) useWebsiteFiles();
+    if (state.website.status === 'completed' && state.website.parent_id
+        && state.website.parent_id === $('heal-parent').value
+        && !$('train-file').value && !$('eval-file').value) useWebsiteFiles();
   }
+}
+function updateRunCatalog(result) {
+  state.jobs = result.jobs;
+  state.parents = result.parent_checkpoints ?? state.jobs.filter((job) => job.status === 'completed' && job.operation !== 'probe');
+  renderJobs();
+  renderProbeResult();
+  updateParents();
+  updateButtons();
 }
 $('connect').addEventListener('click', () => action(connect));
 $('refresh').addEventListener('click', () => action(refresh));
@@ -239,25 +272,35 @@ function renderModels() {
   const query = $('model-search').value.trim().toLocaleLowerCase();
   const filtered = all.filter((model) => `${model.label} ${model.path} ${model.architecture} ${model.reason}`.toLocaleLowerCase().includes(query));
   const selected = state.selectedModel?.id;
-  $('source-model').replaceChildren(new Option(all.length ? 'Choose a model, or enter a path / Hub ID below' : 'No models found — scan a folder or enter a path below', ''));
-  const groups = { trained: 'Your trained models', merged: 'Merged full SafeTensors exports', local: 'Local model folders', cached: 'Downloaded Hugging Face checkpoints', surgery: 'Earlier surgery checkpoints' };
-  for (const [kind, label] of Object.entries(groups)) {
-    const entries = filtered.filter((model) => model.kind === kind);
+  const eligible = all.filter((model) => model.eligible).length;
+  const ready = filtered.filter((model) => model.eligible);
+  const needsPreparation = filtered.filter((model) => !model.eligible);
+  $('source-model').replaceChildren(new Option(filtered.length ? 'Choose a checkpoint' : 'No matching models', ''));
+  const groups = [
+    ['Ready · trained models and merged exports', ready.filter((model) => ['trained', 'merged'].includes(model.kind))],
+    ['Ready · earlier surgery checkpoints', ready.filter((model) => model.kind === 'surgery')],
+    ['Ready · downloaded or local base models', ready.filter((model) => ['local', 'cached'].includes(model.kind))],
+    ['Needs preparation · select to see why', needsPreparation],
+  ];
+  for (const [label, entries] of groups) {
     if (!entries.length) continue;
     const group = document.createElement('optgroup'); group.label = label;
-    for (const model of entries) group.append(new Option(`${model.label} · ${model.eligible ? model.architecture : 'needs preparation'}`, model.id));
+    for (const model of entries) group.append(new Option(`${model.label}${model.architecture ? ` · ${model.architecture}` : ''}`, model.id));
     $('source-model').append(group);
   }
   if (selected && filtered.some((model) => model.id === selected)) $('source-model').value = selected;
-  $('library-summary').textContent = `${all.length} model entries found · ${all.filter((model) => model.eligible).length} eligible for preflight${query ? ` · ${filtered.length} match your search` : ''}. Adapters and unsupported formats remain listed with preparation steps.`;
+  const scope = eligible
+    ? `${eligible} ready for preflight out of ${all.length} models in the library.`
+    : `The library has no eligible checkpoints yet (${all.length} entries found). Add a full SafeTensors model to the shared workspace inputs or enter a compatible Hub model ID below.`;
+  $('library-summary').textContent = query ? `${scope} ${filtered.length} match your search.` : scope;
   const roots = $('model-roots-content'); roots.replaceChildren();
   for (const root of state.library?.roots || []) roots.append(element('p', `${root.label}: ${root.path}${root.available ? '' : ' (not present in this backend)'}`));
   for (const warning of state.library?.warnings || []) roots.append(element('p', warning, 'discovery-warning'));
   if (state.selectedModel) {
     const updated = all.find((model) => model.id === state.selectedModel.id);
-    if (!updated) { state.selectedModel = null; state.plan = null; $('plan-results').hidden = true; $('selected-model').hidden = true; }
+    if (!updated) { state.selectedModel = null; invalidateExpansion(); $('selected-model').hidden = true; }
     else {
-      if (updated.eligible !== state.selectedModel.eligible) { state.plan = null; $('plan-results').hidden = true; }
+      if (updated.eligible !== state.selectedModel.eligible) invalidateExpansion();
       showSelectedModel(updated);
     }
   }
@@ -278,31 +321,38 @@ $('scan-models').addEventListener('click', () => action(() => loadModels(true)))
 $('model-search').addEventListener('input', renderModels);
 $('source-model').addEventListener('change', () => {
   const model = state.library?.models.find((entry) => entry.id === $('source-model').value);
-  state.plan = null; $('plan-results').hidden = true;
+  invalidateExpansion();
   if (model) { showSelectedModel(model); $('source').value = model.path; $('revision').value = 'main'; $('first').value = 0; $('count').value = 1; $('copies').value = 1; }
   else { state.selectedModel = null; $('selected-model').hidden = true; }
   updateButtons();
 });
 function updateParents() {
-  const checkpoints = state.jobs.filter((job) => job.status === 'completed' && job.operation !== 'probe');
+  const checkpoints = state.parents;
   for (const id of ['heal-parent','probe-parent']) {
     const selected = $(id).value; $(id).replaceChildren(new Option(checkpoints.length ? 'Select a checkpoint' : 'Create an expanded checkpoint first', ''));
-    for (const job of checkpoints) $(id).add(new Option(`${checkpointName(job)} · ${isHealed(job) ? 'Healed' : 'Expanded'} · ${job.id.slice(0,8)}`, job.id));
+    for (const job of checkpoints) {
+      const architecture = job.architecture || job.evidence?.base_model_type;
+      $(id).add(new Option(`${checkpointName(job)} · ${isHealed(job) ? 'Healed' : 'Expanded'}${architecture ? ` · ${architecture}` : ''} · ${job.id.slice(0,8)}`, job.id));
+    }
     if (checkpoints.some((job) => job.id === selected)) $(id).value = selected;
+    else if (id === 'heal-parent' && checkpoints.length) $(id).value = checkpoints[0].id;
   }
 }
 function renderJobs() {
   $('jobs').replaceChildren();
   if (!state.jobs.length) $('jobs').append(element('p', 'No runs yet. Start by checking your source architecture.'));
   for (const job of state.jobs) {
-    const card = element('article', undefined, `run ${job.status}`);
-    const heading = element('div', undefined, 'run-head'); heading.append(element('strong', `${job.plan?.healing ? 'Expansion & healing' : job.operation === 'expand' ? 'Architecture expansion' : job.operation === 'heal' ? 'Continual pre-training' : 'Prompt test'}${job.operation !== 'probe' && job.evidence ? ` · ${checkpointName(job)}` : ''} · ${job.id.slice(0,8)}`), element('span', job.stage?.startsWith('healing_') && job.status === 'completed' ? job.stage.replaceAll('_', ' ') : job.status, 'status'));
-    card.append(heading, element('p', `${new Date(job.created_at * 1000).toLocaleString()} · ${job.message}`));
     const proof = job.evidence;
+    const blankProbe = job.operation === 'probe' && proof && !hasVisibleCompletion(proof.completion);
+    const status = blankProbe ? 'failed' : job.status;
+    const card = element('article', undefined, `run ${status}`);
+    const heading = element('div', undefined, 'run-head'); heading.append(element('strong', `${job.plan?.healing ? 'Expansion & healing' : job.operation === 'expand' ? 'Architecture expansion' : job.operation === 'heal' ? 'Continual pre-training' : 'Prompt test'}${job.operation !== 'probe' && job.evidence ? ` · ${checkpointName(job)}` : ''} · ${job.id.slice(0,8)}`), element('span', job.stage?.startsWith('healing_') && status === 'completed' ? job.stage.replaceAll('_', ' ') : status, 'status'));
+    card.append(heading, element('p', `${new Date(job.created_at * 1000).toLocaleString()} · ${blankProbe ? 'The model generated no visible text.' : job.message}`));
     if (job.status === 'completed' && proof) {
-      if (job.operation === 'probe') card.append(element('p', `Prompt (${proof.prompt_format === 'chat' ? 'chat' : 'raw'}): ${proof.prompt}`), element('div', proof.completion || '(No visible completion tokens)', 'callout'));
+      if (job.operation === 'probe') card.append(element('p', `Prompt (${proof.prompt_format === 'chat' ? 'chat' : 'raw'}): ${proof.prompt}`), element('div', visibleCompletion(proof.completion), 'callout'));
       else {
-        card.append(element('p', `${count(proof.expanded_parameters)} parameters · reload and finite-output check passed · ${proof.status.replaceAll('_',' ')}`), element('code', job.model_path));
+        const checks = proof.generation_verification ? 'reload and generation checks passed' : 'reload and finite-output check passed';
+        card.append(element('p', `${count(proof.expanded_parameters)} parameters · ${checks} · ${proof.status.replaceAll('_',' ')}`), element('code', job.model_path));
         if (proof.before_evaluation) card.append(element('p', `Held-out loss: ${proof.before_evaluation.loss.toFixed(4)} → ${proof.after_evaluation.loss.toFixed(4)} (${proof.loss_improved ? 'lower' : 'did not improve'}). ${count(proof.training_tokens)} token exposures; ${proof.repeated_passes} repeated pass(es). Broad quality still needs review.`));
         if (proof.source_evaluation && proof.after_evaluation) {
           const sourceLoss = proof.source_evaluation.loss;
@@ -313,7 +363,7 @@ function renderJobs() {
         for (const [label, destination] of [['Heal this checkpoint','heal'], ['Test a prompt','review']]) {
           const button = element('button', label, 'secondary'); button.addEventListener('click', () => { $(destination === 'heal' ? 'heal-parent' : 'probe-parent').value = job.id; state.healPlan = null; $('heal-results').hidden = true; updateButtons(); view(destination); }); actions.append(button);
         }
-        const more = element('button', 'Expand again', 'secondary'); more.addEventListener('click', () => { $('source').value = job.model_path; state.selectedModel = null; $('source-model').value = ''; $('selected-model').hidden = true; state.plan = null; $('plan-results').hidden = true; updateButtons(); view('plan'); }); actions.append(more); card.append(actions);
+        const more = element('button', 'Expand again', 'secondary'); more.addEventListener('click', () => { $('source').value = job.model_path; state.selectedModel = null; $('source-model').value = ''; $('selected-model').hidden = true; invalidateExpansion(); updateButtons(); view('plan'); }); actions.append(more); card.append(actions);
       }
     }
     $('jobs').append(card);
@@ -325,10 +375,43 @@ function renderJobs() {
     const cancel = element('button', 'Request cancellation'); cancel.addEventListener('click', () => action(async () => { const response = await request('cancel','POST',{id:running.id}); $('active-job').append(element('p', response.message)); cancel.disabled = true; })); $('active-job').append(cancel);
   }
 }
+
+function renderProbeResult() {
+  const target = $('probe-result');
+  const run = state.jobs.find((job) => job.id === state.probeJobId);
+  target.hidden = !run;
+  if (!run) return;
+  const blank = run.evidence && !hasVisibleCompletion(run.evidence.completion);
+  target.replaceChildren(element('strong', blank ? 'Prompt test failed' : run.message), element('p', `Prompt test ${run.id.slice(0, 8)}`));
+  if (run.evidence) {
+    target.append(element('p', run.evidence.prompt), element('pre', visibleCompletion(run.evidence.completion)));
+    if (run.evidence.used_cpu_fallback) target.append(element('p', 'Completed using CPU memory and disk offload as needed.'));
+  }
+}
 $('expand').addEventListener('click', () => action(async () => {
   if (!state.plan?.plan.ready) throw new Error('Check the plan first.');
   if (JSON.stringify(state.plan.input) !== JSON.stringify(expansion())) throw new Error('The recipe changed. Check the current plan again.');
   await request('jobs','POST', state.plan.request); await refresh(); view('history');
+}));
+$('expand-and-heal').addEventListener('click', () => action(async () => {
+  const recipe = completeHealingRecipe();
+  if (!autoHealEnabled() || !recipe || !state.plan?.plan.ready) return;
+  const input = { ...expansion(), revision: state.plan.request.revision, healing_recipe: recipe };
+  if (state.combinedPlan?.plan.ready && JSON.stringify(state.combinedPlan.input) === JSON.stringify(input)) {
+    await request('jobs', 'POST', state.combinedPlan.request);
+    await refresh(); view('history');
+    return;
+  }
+  invalidateCombinedPlan();
+  const reviewed = await request('preflight', 'POST', input);
+  const current = { ...expansion(), revision: state.plan?.request.revision, healing_recipe: completeHealingRecipe() };
+  if (!autoHealEnabled() || JSON.stringify(input) !== JSON.stringify(current)) {
+    throw new Error('The combined recipe changed. Check expansion and healing again.');
+  }
+  state.combinedPlan = { ...reviewed, input };
+  const plan = reviewed.plan;
+  $('combined-readiness').hidden = false;
+  readiness($('combined-readiness'), plan.healing ? { ...plan.healing, ready: plan.ready, blockers: plan.blockers } : plan);
 }));
 $('heal-form').addEventListener('submit', (event) => { event.preventDefault(); action(async () => {
   const input = healing();
@@ -342,16 +425,58 @@ $('heal').addEventListener('click', () => action(async () => {
   if (!state.healPlan?.plan.ready) throw new Error('Check healing resources first.');
   await request('jobs','POST',state.healPlan.request); await refresh(); view('history');
 }));
+async function sendDatasetChunk(body) {
+  for (let retries = 0; ; retries++) {
+    try { return await request('dataset', 'POST', body); }
+    catch (problem) {
+      if (retries >= 15 || !/unavailable|timed out|network error|status code 5/i.test(problem.message)) throw problem;
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+    }
+  }
+}
 for (const prefix of ['train','eval']) $(`${prefix}-upload`).addEventListener('change', () => action(async () => {
-  const file = $(`${prefix}-upload`).files[0]; if (!file) return;
-  if (file.size > 16 * 1024 * 1024) throw new Error('For files over 16 MiB, use a mounted backend path.');
-  const text = new TextDecoder('utf-8', {fatal:true}).decode(await file.arrayBuffer());
-  const result = await request('dataset','POST',{text}); $(`${prefix}-file`).value = result.path;
-  healingRecipeChanged();
+  const picker = $(`${prefix}-upload`);
+  const file = picker.files[0]; if (!file) return;
+  const status = $(`${prefix}-upload-status`);
+  status.textContent = `Preparing ${file.name}…`;
+  let uploadId;
+  try {
+    const suffix = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+    const session = await sendDatasetChunk({upload:'start', size:file.size, suffix});
+    uploadId = session.upload_id;
+    let offset = session.offset;
+    while (offset < file.size) {
+      const buffer = new Uint8Array(await file.slice(offset, offset + 1024 * 1024).arrayBuffer());
+      let binary = '';
+      for (let start = 0; start < buffer.length; start += 32768) {
+        binary += String.fromCharCode(...buffer.subarray(start, start + 32768));
+      }
+      const result = await sendDatasetChunk({upload:'chunk', upload_id:uploadId, offset, data:btoa(binary)});
+      offset = result.offset;
+      status.textContent = `Uploading ${file.name} · ${Math.floor(offset * 100 / file.size)}%`;
+    }
+    const result = await sendDatasetChunk({upload:'finish', upload_id:uploadId});
+    $(`${prefix}-file`).value = result.path;
+    status.textContent = `Ready · ${file.name}`;
+    healingRecipeChanged();
+  } catch (problem) {
+    if (uploadId) await request('dataset', 'POST', {upload:'cancel', upload_id:uploadId}).catch(() => {});
+    status.textContent = problem.message;
+  } finally {
+    picker.value = '';
+  }
 }));
 $('probe-form').addEventListener('submit', (event) => { event.preventDefault(); action(async () => {
-  await request('jobs','POST',{operation:'probe',parent_id:$('probe-parent').value,prompt:$('prompt').value,prompt_format:$('prompt-format')?.value || 'auto',max_new_tokens:$('new-tokens').value});
-  await refresh(); view('history');
+  const result = $('probe-result');
+  result.hidden = false;
+  result.replaceChildren(element('p', 'Checking resources and starting the prompt test…'));
+  try {
+    const {job} = await request('jobs','POST',{operation:'probe',parent_id:$('probe-parent').value,prompt:$('prompt').value,prompt_format:$('prompt-format')?.value || 'auto',max_new_tokens:$('new-tokens').value});
+    state.probeJobId = job.id;
+    await refresh();
+  } catch (problem) {
+    result.replaceChildren(element('p', problem.message));
+  }
 }); });
 setInterval(() => { if (state.connected && !state.busy && active()) action(refresh); }, 2500);
 function renderWebsite() {
@@ -359,6 +484,7 @@ function renderWebsite() {
   if (!build) return;
   const target = $('website-status'); target.hidden = false; target.replaceChildren();
   target.append(element('strong', build.message));
+  if (build.parent_name) target.append(element('p', `Selected checkpoint · ${build.parent_name}`));
   const collecting = ['queued','running'].includes(build.status);
   $('website-cancel').hidden = !collecting;
   $('website-download').hidden = build.status !== 'completed';
@@ -369,8 +495,8 @@ function renderWebsite() {
     target.append(element('p', `${coverage.documents} documents · ${coverage.training_documents} training / ${coverage.evaluation_documents} evaluation · ${coverage.store_links} app-store links · ${coverage.domains.length} domains. ${coverage.failures.length} collection notes; ${coverage.pending_urls} discovered URLs remain.`));
     target.append(element('p', `Reusable archive: ${result.archive}`));
     if (coverage.budget_reached || coverage.failures.length) target.append(element('p', 'Review manifest.json in the ZIP for coverage, blocked pages, failed requests, and source terms. This snapshot does not claim every page was collected.'));
-    if (result.training_blocker) target.append(element('p', `Dataset is ready; full training did not start: ${result.training_blocker}`, 'blocked'));
-    if (result.healing_job) target.append(element('p', `Full-model healing run: ${result.healing_job.slice(0,8)}. Follow progress in Run history.`));
+    if (result.training_blocker) target.append(element('p', `Dataset is ready. Healing could not start. ${result.training_blocker}`, 'blocked'));
+    if (result.healing_job) target.append(element('p', `Healing run ${result.healing_job.slice(0,8)} is in Run history.`));
   }
 }
 $('website-build')?.addEventListener('click', () => action(async () => {
@@ -391,14 +517,29 @@ $('website-download')?.addEventListener('click', () => action(async () => {
   const link = element('a'); link.href = url; link.download = result.filename; document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url),30000);
 }));
 function useWebsiteFiles() {
-  if (state.website?.status !== 'completed') return;
+  if (state.website?.status !== 'completed') return false;
+  if (state.website.parent_id) {
+    if (!state.parents.some((parent) => parent.id === state.website.parent_id)) {
+      error('The verified checkpoint linked to this dataset is currently unavailable.');
+      return false;
+    }
+    $('heal-parent').value = state.website.parent_id;
+  }
   $('train-file').value = state.website.result.train_file; $('eval-file').value = state.website.result.eval_file;
   healingRecipeChanged(); updateButtons();
+  return true;
 }
-$('website-use')?.addEventListener('click', () => { useWebsiteFiles(); view('heal'); $('heal-parent').scrollIntoView({block:'center'}); $('heal-parent').focus(); });
+$('website-use')?.addEventListener('click', () => action(async () => {
+  if (!state.website.parent_id && $('heal-parent').value) {
+    state.website = await request('website-status', 'POST', {id:state.website.id,parent_id:$('heal-parent').value});
+    renderWebsite();
+  }
+  if (!useWebsiteFiles()) return;
+  view('heal'); $('heal-parent').scrollIntoView({block:'center'}); $('heal-parent').focus();
+}));
 $('full-gpu-pilot')?.addEventListener('click', () => {
   const gpu = [...$('device').options].find((option) => option.value.startsWith('cuda:'));
-  if (!gpu) { error('No CUDA GPU is available to this runtime. Choose CPU with standard AdamW or update GPU access first.'); updateButtons(); return; }
+  if (!gpu) { error('No GPU is available to this runtime. Choose CPU with Smart phases or update accelerator access.'); updateButtons(); return; }
   $('device').value = gpu.value; $('train-scope').value = 'full'; $('optimizer').value = 'auto';
   for (const [id,value] of Object.entries({steps:100,'sequence-length':256,'learning-rate':.00001,accumulation:1,'eval-blocks':8})) $(id).value = value;
   healingRecipeChanged(); error(); updateButtons();
@@ -410,8 +551,10 @@ setInterval(async () => {
   try {
     state.website = await request('website-status','POST',{id:state.website.id}); renderWebsite();
     if (state.website.status === 'completed') {
-      useWebsiteFiles();
-      if (state.website.result.healing_job || state.website.result.training_blocker) $('train-scope').value = 'full';
+      if (!$('train-file').value && !$('eval-file').value && !state.website.result.healing_job
+          && (!state.website.parent_id || state.website.parent_id === $('heal-parent').value)) {
+        useWebsiteFiles();
+      }
       await refresh();
     }
     updateButtons();

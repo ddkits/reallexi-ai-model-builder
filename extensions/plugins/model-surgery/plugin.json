@@ -1,11 +1,11 @@
 {
   "id": "model-surgery",
   "name": "Model Surgery",
-  "version": "0.3.1",
+  "version": "0.3.10",
   "owner": "Reallexi LLC",
   "license": "Apache-2.0",
   "copyright": "Copyright (c) 2026 Reallexi LLC. All rights reserved.",
-  "description": "Community depth expansion, automatic healing, and held-out comparison for Llama and Qwen2 text models.",
+  "description": "Community depth expansion, automatic healing, and held-out comparison for supported Llama, Qwen2, and Phi-3 text models.",
   "extension_points": [
     "ui.page",
     "ui.asset",

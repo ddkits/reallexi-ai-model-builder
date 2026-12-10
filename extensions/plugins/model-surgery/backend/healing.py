@@ -6,6 +6,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import importlib
+import json
 import math
 import shutil
 from pathlib import Path
@@ -44,26 +45,143 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-def validate_data(request):
+def validate_data(request, *, require_rights=True):
     train, evaluation = Path(request["train_file"]), Path(request["eval_file"])
     for path in (train, evaluation):
-        if not path.is_file() or path.suffix.lower() not in {".txt", ".md"} or path.stat().st_size == 0:
-            raise ValueError("Use nonempty UTF-8 .txt or .md files for training and held-out evaluation.")
+        if not path.is_file() or path.suffix.lower() not in {".txt", ".md", ".json", ".jsonl", ".ndjson"} or path.stat().st_size == 0:
+            raise ValueError("Use nonempty UTF-8 TXT, Markdown, JSON, or JSONL files for training and held-out evaluation.")
     if train.resolve() == evaluation.resolve():
         raise ValueError("Use a separate held-out evaluation file.")
-    if not request.get("data_rights_confirmed"):
+    if require_rights and not request.get("data_rights_confirmed"):
         raise ValueError("Confirm that you have permission to train on the selected text.")
     return train, evaluation
 
 
-def preflight(request, output_root, expansion=None):
+def json_rows(stream, check):
+    """Read a JSON array one record at a time. JSONL uses line boundaries."""
+    decoder = json.JSONDecoder()
+    buffer = ""
+    eof = False
+
+    def fill():
+        nonlocal buffer, eof
+        check()
+        chunk = stream.read(65536)
+        buffer += chunk
+        eof = not chunk
+
+    def peek():
+        nonlocal buffer
+        buffer = buffer.lstrip()
+        while not buffer and not eof:
+            fill()
+            buffer = buffer.lstrip()
+        return buffer[:1]
+
+    def value():
+        nonlocal buffer
+        peek()
+        while True:
+            try:
+                row, end = decoder.raw_decode(buffer)
+            except json.JSONDecodeError:
+                if eof:
+                    raise ValueError("Invalid JSON. Use a JSON array of text records or a JSONL file.") from None
+                fill()
+                continue
+            # A value ending exactly at the chunk boundary may be an incomplete number.
+            if end == len(buffer) and not eof:
+                fill()
+                continue
+            buffer = buffer[end:]
+            return row
+
+    wrapped = False
+    if peek() == "{":
+        buffer = buffer[1:]
+        key = value()
+        if not isinstance(key, str) or key not in {"data", "records", "examples", "train"} or peek() != ":":
+            raise ValueError("Use a top-level JSON array or a data, records, examples, or train array. Use JSONL for individual records.")
+        buffer = buffer[1:]
+        wrapped = True
+    if peek() != "[":
+        raise ValueError("Expected a JSON array of training records.")
+    buffer = buffer[1:]
+    if peek() != "]":
+        while True:
+            yield value()
+            if peek() == "]":
+                break
+            if peek() != ",":
+                raise ValueError("Expected a comma between JSON records.")
+            buffer = buffer[1:]
+    buffer = buffer[1:]
+    if wrapped:
+        if peek() != "}":
+            raise ValueError("Use a single records array in a JSON wrapper.")
+        buffer = buffer[1:]
+    if peek():
+        raise ValueError("Unexpected content after the JSON array.")
+
+
+def row_text(row):
+    if isinstance(row, str):
+        return row
+    if not isinstance(row, dict):
+        return ""
+    for key in ("text", "content", "code"):
+        if isinstance(row.get(key), str) and row[key].strip():
+            return row[key]
+    messages = row.get("messages")
+    if isinstance(messages, list):
+        return "\n".join(f"{message.get('role') or 'message'}: {message['content']}" for message in messages
+                         if isinstance(message, dict) and isinstance(message.get("content"), str))
+    fields = ("instruction", "input", "output") if isinstance(row.get("instruction"), str) else ("prompt", "completion", "answer", "response")
+    return "\n".join(row[key] for key in fields if isinstance(row.get(key), str) and row[key].strip())
+
+
+def text_chunks(path, check):
+    suffix = Path(path).suffix.lower()
+    with Path(path).open(encoding="utf-8-sig") as stream:
+        if suffix not in {".json", ".jsonl", ".ndjson"}:
+            while text := stream.read(16384):
+                check()
+                yield text
+            return
+        rows = json_rows(stream, check) if suffix == ".json" else (json.loads(line) for line in stream if line.strip())
+        found = False
+        try:
+            for row in rows:
+                check()
+                text = row_text(row)
+                if not text.strip():
+                    continue
+                found = True
+                for offset in range(0, len(text), 16384):
+                    check()
+                    yield text[offset:offset + 16384]
+                yield "\n\n"
+        except json.JSONDecodeError as error:
+            raise ValueError("Invalid JSONL record. Each nonempty line must be valid JSON.") from error
+        if not found:
+            raise ValueError("The JSON dataset needs text, content, code, messages, instruction/output, or prompt/completion fields.")
+
+
+def preflight(request, output_root, expansion=None, *, preview=False):
     import torch
     config, _ = surgery.configuration(request["source"], request.get("revision", "main"))
     settings = options(request)
     if settings["sequence_length"] > config.max_position_embeddings:
         raise ValueError("Sequence length exceeds the model context window.")
     evidence = expansion or surgery.read_json(Path(request["source"]) / "model_surgery.json")
-    train, evaluation = validate_data(request)
+    train, evaluation = validate_data(request, require_rights=not preview)
+    for dataset in (train, evaluation):
+        if dataset.suffix.lower() in {".json", ".jsonl", ".ndjson"}:
+            with_chunks = text_chunks(dataset, lambda: None)
+            try:
+                next(with_chunks)
+            finally:
+                with_chunks.close()
     total = evidence["expanded_parameters"]
     added = total - evidence["original_parameters"]
     trainable = added if settings["train_scope"] == "inserted" else total
@@ -83,11 +201,15 @@ def preflight(request, output_root, expansion=None):
         except (ImportError,OSError,RuntimeError):
             pass
     largest = config.hidden_size*max(config.vocab_size,config.intermediate_size,config.hidden_size)
-    settings['optimizer'],settings['device'],training_gb = phases.training_strategy(total,trainable,activation,largest,settings['optimizer'],requested_device,float(capacity.get('memory_available_gb') or 0),free_gb,has_8bit)
-    ram_gb = max(total * 4 / surgery.GIB * 1.6 + 1, training_gb if settings["device"] == "cpu" else 0)
-    disk_gb = total * 4 / surgery.GIB * 1.1 + .1
+    dtype = getattr(config, "dtype", None)
+    weight_width = 2 if dtype in {torch.float16, torch.bfloat16} else 4
+    settings['optimizer'],settings['device'],training_gb = phases.training_strategy(total,trainable,activation,largest,settings['optimizer'],requested_device,float(capacity.get('memory_available_gb') or 0),free_gb,has_8bit,weight_width)
+    ram_gb = max(2.5 + largest * weight_width * 2 / surgery.GIB, training_gb if settings["device"] == "cpu" else 0)
+    disk_gb = total * weight_width / surgery.GIB * 1.1 + .1
     optimizer_disk_gb = trainable*12/surgery.GIB*1.05 if settings['optimizer']=='disk_adamw' else 0
     blockers = []
+    if not request.get("data_rights_confirmed"):
+        blockers.append("Confirm permission to use these files before starting healing.")
     if settings["optimizer"] == "adamw8bit":
         try:
             import bitsandbytes as bnb
@@ -96,8 +218,6 @@ def preflight(request, output_root, expansion=None):
         except (ImportError, OSError, RuntimeError) as error:
             blockers.append(f"8-bit AdamW is unavailable in this runtime: {error}. Update the runtime or select standard AdamW.")
     available_ram = float(capacity.get("memory_available_gb") or 0)
-    # The loading estimate already includes 60% headroom plus 1 GiB;
-    # execution strategies also reserve working buffers. Do not reserve twice.
     if ram_gb > available_ram:
         blockers.append(f"Healing needs about {ram_gb:.2f} GiB backend RAM including headroom; {available_ram:.2f} GiB is available of {float(capacity.get('memory_total_gb') or 0):.2f} GiB visible to this runtime. Windows host RAM and GPU memory are separate; Docker/WSL may expose less than installed RAM.")
     combined_disk_gb = disk_gb + optimizer_disk_gb + (disk_gb if expansion else 0)
@@ -118,19 +238,17 @@ def preflight(request, output_root, expansion=None):
             "total_accelerator_gb": round(total_vram_gb,3), "requested_device": requested_device,
             "smart_phases": {"optimizer":settings['optimizer'],"device":settings['device'],"checkpoint_shard_mib":256,"optimizer_buffer_mib":4,"scope_preserved":True},
             "train_bytes": train.stat().st_size, "eval_bytes": evaluation.stat().st_size,
-            "note": "Estimates include float32 weights, gradients, and the selected optimizer state. 8-bit AdamW quantizes optimizer state, not model weights. Repeated data passes do not add unique training tokens."}
+            "note": "Estimates use checkpoint precision and include working buffers and the selected optimizer state. Repeated data passes do not add unique training tokens."}
 
 
 def text_blocks(path, tokenizer, length, check=lambda: None):
     pending = []
-    with Path(path).open(encoding="utf-8") as stream:
-        # read(size) bounds memory even if the input contains no line breaks.
-        while text := stream.read(16384):
-            check()
-            pending.extend(tokenizer.encode(text, add_special_tokens=False))
-            while len(pending) >= length:
-                yield pending[:length]
-                pending = pending[length:]
+    for text in text_chunks(path, check):
+        pending.extend(tokenizer.encode(text, add_special_tokens=False))
+        consumed = len(pending) // length * length
+        for offset in range(0, consumed, length):
+            yield pending[offset:offset + length]
+        pending = pending[consumed:]
     if len(pending) >= 2:
         yield pending
 
@@ -166,6 +284,7 @@ def heal(source, destination, request, check=lambda: None, progress=lambda **kw:
         raise ValueError("Healing output already exists.")
     train_file, eval_file = request["train_file"], request["eval_file"]
     check()
+    progress(stage="preparing_dataset", message="Checking training and held-out dataset files")
     train_hash, eval_hash = file_hash(train_file), file_hash(eval_file)
     if train_hash == eval_hash:
         raise ValueError("Training and evaluation files have identical contents. Use genuinely held-out text.")
@@ -175,11 +294,30 @@ def heal(source, destination, request, check=lambda: None, progress=lambda **kw:
         if source_baseline["eval_sha256"] != eval_hash:
             raise ValueError("The evaluation file changed after measuring source loss.")
         provenance["source_evaluation"] = source_baseline["evaluation"]
+    origin_checks = provenance.get("generation_verification", {}).get("baseline", {})
+    original = Path(provenance.get("source") or "")
+    if not origin_checks and provenance.get("initialization") == "copy" and original.is_absolute() and original.is_dir():
+        progress(stage="evaluating_source", message="Checking prompt generation on the original source")
+        config, _ = surgery.configuration(str(original))
+        plan = surgery.prompt_inference_plan(original, destination.parent, config, surgery.GENERATION_CHECK_TOKENS)
+        if not plan["ready"]:
+            raise ValueError(" ".join(plan["blockers"]))
+        origin_checks, _ = surgery.run_prompt_inference(
+            original, destination.parent, plan["budget"],
+            lambda model, tokenizer: surgery.generation_checks(model, tokenizer, check),
+            check, progress, stage="evaluating_source",
+        )
     progress(stage="loading", message="Loading expanded checkpoint")
-    model, tokenizer = surgery.load_model(source)
-    model.config.model_name = surgery.lexi_name(provenance["expanded_parameters"])
     device = torch.device(settings["device"])
-    model.to(device)
+    model, tokenizer = surgery.load_model(source, device_map={"": str(device)})
+    progress(stage="evaluating", message="Checking prompt generation before healing")
+    generation_baseline = surgery.generation_checks(model, tokenizer, check)
+    for name, probe in generation_baseline.items():
+        original = origin_checks.get(name, {})
+        for field in ("visible", "correct"):
+            if original.get(field):
+                probe[field] = True
+    model.config.model_name = surgery.lexi_name(provenance["expanded_parameters"])
     model.config.use_cache = False
     if settings["train_scope"] == "inserted":
         model.requires_grad_(False)
@@ -198,7 +336,8 @@ def heal(source, destination, request, check=lambda: None, progress=lambda **kw:
         import bitsandbytes as bnb
         optimizer = bnb.optim.AdamW8bit(trainable, lr=settings["learning_rate"], weight_decay=.01)
     else:
-        optimizer = torch.optim.AdamW(trainable, lr=settings["learning_rate"], weight_decay=.01)
+        epsilon = 1e-4 if next(iter(trainable)).dtype == torch.float16 else 1e-8
+        optimizer = torch.optim.AdamW(trainable, lr=settings["learning_rate"], weight_decay=.01, eps=epsilon)
     optimizer.zero_grad(set_to_none=True)
     blocks = iter(text_blocks(train_file, tokenizer, settings["sequence_length"], check))
     consumed, repeats = 0, 0
@@ -240,7 +379,6 @@ def heal(source, destination, request, check=lambda: None, progress=lambda **kw:
     destination.mkdir(parents=True, exist_ok=False)
     model.gradient_checkpointing_disable()
     model.config.use_cache = True
-    model.to("cpu")
     progress(stage="saving", message="Saving healed model to a new checkpoint")
     importlib.import_module("extensions.plugins.model-surgery.backend.phases").save_checkpoint(model, destination)
     tokenizer.save_pretrained(destination)
@@ -251,19 +389,29 @@ def heal(source, destination, request, check=lambda: None, progress=lambda **kw:
             shutil.copy2(Path(source) / filename, destination / filename)
     # The last loss graph can retain parameter references after backward.
     # Release it before loading a second copy for serialization verification.
+    model_config = model.config
     del optimizer, trainable, model, loss, data
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     check()
-    progress(stage="verifying", message="Reloading healed model")
-    loaded, tokenizer = surgery.load_model(destination)
-    surgery.finite_weights(loaded)
-    surgery.finite_probe(loaded, tokenizer)
+    progress(stage="verifying", message="Reloading healed model and checking prompt generation")
+    verify_plan = surgery.prompt_inference_plan(destination, destination.parent, model_config, surgery.GENERATION_CHECK_TOKENS)
+    if not verify_plan["ready"]:
+        raise ValueError(" ".join(verify_plan["blockers"]))
+    def check_reloaded_generation(model, tokenizer):
+        surgery.finite_probe(model, tokenizer)
+        return surgery.generation_checks(model, tokenizer, check)
+
+    checks, _ = surgery.run_prompt_inference(
+        destination, destination.parent, verify_plan["budget"], check_reloaded_generation, check, progress, stage="verifying",
+    )
+    generation_verification = surgery.verify_generation(checks, generation_baseline, "Healed model")
     provenance.update(surgery.ATTRIBUTION, model_name=surgery.lexi_name(provenance["expanded_parameters"]),
-                      base_model_type=loaded.config.model_type,
+                      base_model_type=model_config.model_type,
                       standalone_base=True,
                       status="trained_needs_quality_review", quality_validated=False,
+                      generation_verification=generation_verification,
                       trainable_parameters=trainable_count, training_tokens=consumed, repeated_passes=repeats,
                       before_evaluation=baseline, after_evaluation=result, loss_improved=result["loss"] < baseline["loss"],
                       train_sha256=train_hash, eval_sha256=eval_hash, healing_options=settings)

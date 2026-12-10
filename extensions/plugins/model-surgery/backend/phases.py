@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import inspect
+import shutil
 from pathlib import Path
 
 CHECKPOINT_SHARD_BYTES = 256 * 1024**2
@@ -24,13 +25,13 @@ def save_checkpoint(model, destination):
     model.save_pretrained(destination, **options)
 
 
-def training_strategy(total, trainable, activation_gb, largest_parameters, requested, device, ram_gb, vram_gb, has_8bit):
+def training_strategy(total, trainable, activation_gb, largest_parameters, requested, device, ram_gb, vram_gb, has_8bit, weight_bytes=4):
     """Keep scope/work unchanged; trade optimizer storage and execution speed."""
     gib = 1024**3
     def memory(optimizer):
         if optimizer == 'disk_adamw':
-            return (total+largest_parameters)*4/gib+activation_gb+1.25
-        return (total*4+trainable*(7 if optimizer=='adamw8bit' else 12))/gib+activation_gb+1
+            return (total+largest_parameters)*weight_bytes/gib+activation_gb+1.25
+        return (total*weight_bytes+trainable*(7 if optimizer=='adamw8bit' else 3*weight_bytes))/gib+activation_gb+1
     candidates = [requested] if requested != 'auto' else ['adamw']+(['adamw8bit'] if device!='cpu' and has_8bit else [])+['disk_adamw']
     # CPU estimates already include fixed working headroom. Keep the extra
     # accelerator reserve for CUDA allocations without double-reserving RAM.
@@ -140,6 +141,41 @@ class DiskAdamW:
         for handle in self.handles:
             handle.remove()
         self.handles.clear()
+
+    def save_checkpoint(self, destination):
+        """Snapshot moments and in-flight gradients without materializing them."""
+        destination.mkdir()
+        for index in sorted(self.steps.keys() | self.indices):
+            suffixes = (["m", "v"] if index in self.steps else []) + (["grad"] if index in self.indices else [])
+            for suffix in suffixes:
+                self.check()
+                shutil.copyfile(self.path(index, suffix), destination / self.path(index, suffix).name)
+        (destination / "state.json").write_text(json.dumps({
+            "steps": self.steps,
+            "gradients": sorted(self.indices),
+            "shapes": [list(parameter.shape) for parameter in self.parameters],
+        }), encoding="utf-8")
+
+    def restore_checkpoint(self, source):
+        source = Path(source)
+        state = json.loads((source / "state.json").read_text(encoding="utf-8"))
+        if state["shapes"] != [list(parameter.shape) for parameter in self.parameters]:
+            raise ValueError("Disk optimizer checkpoint parameters do not match this model.")
+        steps = {int(index): int(step) for index, step in state["steps"].items()}
+        gradients = set(state["gradients"])
+        for index in sorted(steps.keys() | gradients):
+            if not 0 <= index < len(self.parameters):
+                raise ValueError("Disk optimizer checkpoint contains an invalid parameter index.")
+            suffixes = (["m", "v"] if index in steps else []) + (["grad"] if index in gradients else [])
+            for suffix in suffixes:
+                destination = self.path(index, suffix)
+                saved = source / destination.name
+                if saved.stat().st_size != self.parameters[index].numel() * 4:
+                    raise ValueError(f"Disk optimizer checkpoint is incomplete for parameter {index}.")
+                self.check()
+                shutil.copyfile(saved, destination)
+        self.steps, self.indices = steps, gradients
+        return len(gradients)
 
     def state_dict(self):
         raise RuntimeError("Disk-backed optimizer working state is not embedded in a model checkpoint. Continuation reloads verified weights with fresh optimizer state.")

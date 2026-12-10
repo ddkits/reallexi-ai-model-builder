@@ -13,9 +13,17 @@ AMD training needs a supported ROCm environment. Apple MPS depends on native
 runtime support. CPU remains an available local option. Use the workspace's
 resource report to check the selected device and available memory before a run.
 
-Model Surgery performs expansion on CPU and checks RAM and disk first. Its
-healing page lists CPU and runtime-visible CUDA/ROCm devices and estimates
-float32 model, gradient, optimizer, and activation memory before training.
+When both local training backends are running, the New Training form can route
+a job to either backend and shows that backend's resource report. Completed
+LoRA and full-model artifacts can be continued across runtimes when both
+backends can read the same shared artifact directory. On Windows, the Docker
+and AMD WSL launchers use the project's shared backend/data directory; AMD
+artifacts are stored in a separate runtime namespace. Training datasets must
+also be readable by the backend selected for the job.
+
+Model Surgery checks available resources before expansion and uses local
+storage to keep working memory bounded. Its healing page checks the runtime's
+available resources before training begins and displays the selected plan.
 It has no fixed model-size ceiling; resource fit and the supported architecture
 determine feasibility. See [Model Surgery](MODEL_SURGERY.md).
 
