@@ -9,15 +9,16 @@ the existing Plugin Admin Unlock. This free community extension offers:
 
 1. **Plan & expand:** select a trained model, merged export, local folder,
    downloaded Hub checkpoint, or earlier surgery result from **Your models**.
-   Search the list or scan a mounted folder. Models needing preparation remain
-   visible with a reason. Choose a full SafeTensors Llama or Qwen2 text model,
+   Ready checkpoints appear first. Search the list or scan a shared workspace
+   folder. Models needing preparation remain
+   visible with a reason. Choose a full SafeTensors Llama, Qwen2, or Phi-3 text model,
    inspect it, and choose a growth preset or calculate a target size. The page
    explains each advanced option and recommends identity initialization.
    To train automatically, configure files, rights, and training options on
-   **Heal**, then return to **Plan & expand**, enable automatic healing,
-   inspect the plan, and select **Expand & train**. The worker verifies the
+   **Heal**, then return to **Plan & expand**, show the optional combined action,
+   and select **Check expansion & healing**. Once ready, select **Expand & train**. The worker verifies the
    new checkpoint before training. If healing stops, the expansion remains
-   available in history. For a standalone expansion, select **Start expansion**
+   available in history. For a standalone expansion, select **Expand only**
    and use **Continue to healing** when ready.
 2. **Heal:** train inserted layers or all parameters on raw text, with separate
    held-out evaluation and a fresh RAM/device/disk preflight.
@@ -41,8 +42,10 @@ the existing Plugin Admin Unlock. This free community extension offers:
 
 There is no fixed upper model size. Reachable sizes grow in complete layers;
 architecture compatibility and available resources determine feasibility.
-In a local Phi-3 verification, a 3.836B checkpoint expanded to 3.937B and passed its initial output check. The estimated expansion RAM was 5.43 GiB, down from 24.47 GiB. Smart resource planning for expansion and resumable full-model training is in the upcoming runtime update.
-
+Expansion writes SafeTensors shards at the source precision. Verification
+can place weights in GPU memory, CPU RAM, and temporary disk offload.
+In one local Phi-3 run, a 3.836B checkpoint expanded to 3.937B and passed its
+identity probe. Its estimated expansion RAM fell from 24.47 GiB to 5.43 GiB.
 Expansion always creates a separate checkpoint. Healing creates another one.
 Outputs display **Lexi {size}B** and new files save the measured model name.
 The architecture identifiers and source dependencies needed for loading remain
@@ -69,7 +72,9 @@ studios and commercial dependencies retain their separate release assignments.
 Healing defaults to **Smart phases**. It retains the selected model and scope,
 chooses a fitting optimizer, and can stream gradients and Adam state to disk
 with bounded buffers or select CPU execution. All operations save bounded
-checkpoint shards. Disk optimizer working state is not resumable. Resident
-weights must still fit; dividing a corpus into chunks cannot remove that floor.
+checkpoint shards. For Model Surgery healing, restart from a saved model
+checkpoint. Smart full-model training in the main workspace can also resume
+the optimizer state from a compatible training checkpoint. Resident training
+weights still have to fit the selected GPU or CPU memory.
 Readiness reports backend RAM and GPU VRAM separately. Docker/WSL may expose
 only part of Windows' installed RAM. RAM estimates already include headroom.

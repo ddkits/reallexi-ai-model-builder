@@ -52,18 +52,17 @@ def assess(path):
     if (path / "adapter_config.json").is_file():
         return reject("Adapter only. Build a merged full SafeTensors model in Trained Models, then refresh this list.")
     if (path / "model_index.json").is_file():
-        return reject("Media pipeline. This surgery recipe supports Llama and Qwen2 text causal models.")
+        return reject("Media pipeline. Select a supported full text causal model.")
     config = metadata(path / "config.json")
     if not config:
         return reject("Model configuration is missing or unreadable. Select a complete model folder.")
     result["architecture"] = str(config.get("model_type") or "")
     if result["architecture"] not in SUPPORTED or config.get("is_encoder_decoder"):
-        return reject(f"Architecture {result['architecture'] or 'unknown'} is not supported by the Llama/Qwen2 text recipe.")
+        return reject(f"Architecture {result['architecture'] or 'unknown'} is not supported by the Llama, Qwen2, or Phi-3 text recipes.")
     if config.get("quantization_config"):
         return reject("Quantized checkpoint. Select the original unquantized full model.")
-    layer_types = config.get("layer_types") or []
-    if not isinstance(layer_types, list) or config.get("use_sliding_window") or any(kind != "full_attention" for kind in layer_types):
-        return reject("Hybrid or sliding-attention layout needs a separately tested surgery recipe.")
+    if issue := surgery.attention_layout_issue(result["architecture"], config.get):
+        return reject(issue)
     index_file = path / "model.safetensors.index.json"
     if index_file.exists():
         weight_map = metadata(index_file).get("weight_map")
@@ -156,7 +155,8 @@ def registered_jobs(data_root, warnings):
 
 
 def default_local_roots(project_root, data_root):
-    roots = [("Mounted local inputs", project_root / "local-inputs"), ("Local models", project_root / "models"),
+    inputs = Path(os.environ.get("REALLEXI_WORKSTATION_INPUTS_DIR") or project_root / "local-inputs")
+    roots = [("Mounted local inputs", inputs), ("Local models", project_root / "models"),
              ("Stored models", data_root / "models"), ("Local exports", data_root / "exports")]
     for directory in str(os.getenv("REALLEXI_MODEL_SURGERY_MODEL_DIRS", "")).split(os.pathsep):
         if directory.strip():
@@ -229,9 +229,14 @@ def discover(project_root, data_root, store, directory=None, *, local_roots=None
                 path = job_dir / folder
                 if not path.is_dir():
                     continue
-                status = (formats.get(state_key) or {}).get("status")
-                reason = None if status in {None, "ready", "completed"} else f"Export is {status}. Finish or rebuild the SafeTensors export, then refresh."
-                add(path, "merged", f"{owned_name(metadata(path / 'reallexi-model.json'))} · {names.get(job_id, 'Trained model')} · job #{job_id} · {'custom merge' if folder.startswith('custom') else 'merged SafeTensors'}", job_id, reason)
+                state = formats.get(state_key) or {}
+                status = state.get("status")
+                manifest = metadata(path / "reallexi-model.json")
+                # Packaging starts after the complete checkpoint is written
+                # and publishes the folder before building its download archive.
+                packaging = status == "building" and state.get("phase") == "packaging" and bool(manifest)
+                reason = None if packaging or status in {None, "ready", "completed"} else f"Export is {status}. Finish or rebuild the SafeTensors export, then refresh."
+                add(path, "merged", f"{owned_name(manifest)} · {names.get(job_id, 'Trained model')} · job #{job_id} · {'custom merge' if folder.startswith('custom') else 'merged SafeTensors'}", job_id, reason)
 
     record_root("Surgery checkpoints", store)
     if store.is_dir():

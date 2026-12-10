@@ -21,6 +21,11 @@ operation reaches the runtime that owns the job. Model files and datasets
 stay in that runtime's storage. The native Linux ROCm Compose profile
 requires Linux GPU device access. The Windows AMD launcher uses WSL ROCm.
 
+For text or code training, choose **Select dataset folder** to keep its files
+and subfolders together. Review the file list and training row count before
+starting a run. If a bundle contains multiple dataset schemas, select the
+training file from the saved folder. The form fills in its location.
+
 1. Open **Details** beside a run to review its local files and dataset sources.
    Check individual runs or choose **Select all finished**. Then choose
    **Delete selected** to open the combined review. The total counts removable

@@ -31,11 +31,19 @@ The Transformers architecture identifiers remain unchanged so loading works.
 Upstream dependencies, source lineage, and license notices are retained; naming
 a derived checkpoint Lexi does not make an adapter independent of its source.
 
-The **Your models** picker loads automatically when you connect. It groups
+The **Your models** picker loads automatically when you connect. It shows
+checkpoints ready for preflight first and groups
 completed training jobs, existing merged SafeTensors exports, local model
 folders, downloaded Hugging Face checkpoints, and previous surgery outputs.
 Search by model name, job number, architecture, or folder. Selecting a model
 fills the source path for you.
+The picker uses one library. The native AMD launcher also discovers the
+workstation's shared training artifacts and merged exports, so selecting a GPU
+does not require a separate checkpoint picker. Shared discovery reads metadata
+and leaves the original files in place.
+**Heal** and **Review & use** also list verified surgery checkpoints from
+the shared library. Complete the expansion and reload check before reusing a
+merged training export as a healing parent.
 
 Adapter-only, unsupported, incomplete, missing, and numerically rejected models
 remain listed. Select one to see its preparation message. For a trained LoRA
@@ -57,10 +65,11 @@ separator. Nothing is scanned across the entire drive or home directory.
 1. Select an existing model, or enter a Hugging Face ID or accessible local directory.
    For gated repositories, configure your account in the existing local Hub
    workspace. The planner resolves a Hub revision to a commit.
-2. Use a full, unquantized **Llama or Qwen2 text causal LM** checkpoint with
+2. Use a full, unquantized **Llama, Qwen2, or Phi-3 text causal LM** checkpoint with
    SafeTensors weights and its tokenizer. Adapter-only, GGUF, sliding-window,
    multimodal, mixture-of-experts, and custom-code architectures are not recipes
-   supported by this version. Merge adapters before surgery.
+   supported by this version. A Phi-3 checkpoint can declare an attention
+   window at least as long as its configured context. Merge adapters before surgery.
 3. Select **Inspect model & preview growth** to count parameters without
    allocating weights. Then choose a 25%/50% layer-growth preset or enter a
    target size in billions and select **Calculate layer plan**. The helper
@@ -76,20 +85,24 @@ separator. Nothing is scanned across the entire drive or home directory.
    copies the selected layers, then zeros each new attention output and MLP
    output projection. The worker compares source/expanded probe logits before
    saving. Copy mode preserves the copied weights but can disrupt behavior.
-6. When the resource check is ready, select **Start expansion** in the
+6. When the resource check is ready, select **Expand only** in the
    persistent next-step bar or above the resource message. The bar stays visible
    while scrolling and explains blocked actions. A resource estimate alone does
    not start a run. If another core training job is running, finish or pause it
    first; the start error also appears beside the button.
    The worker saves the expanded checkpoint separately, reloads it,
-   checks the layer count, parameter count, weights, and finite output, then
+   checks the layer count, parameter count, finite output, and prompt generation, then
    publishes it in history with **needs healing** status when run on its own.
    To run both stages together, prepare the recipe on **Heal**, return to
-   **Plan & expand**, enable **Automatically heal the new checkpoint**, and
-   inspect again. The combined check budgets space for both checkpoints and
+   **Plan & expand**, enable **Show the optional Expand & train action**, and
+   select **Check expansion & healing** from the model preview. Select
+   **Expand & train** once the combined check passes. The combined check budgets space for both checkpoints and
    optimizer state. The worker starts healing after verifying the expansion
    and checking resources again. If healing stops, the verified expansion is
    available in Run history for a fresh healing run.
+   Expansion and healing both check generated text before the candidate enters
+   the checkpoint list. They block candidates that generate blank text or lose
+   a basic arithmetic answer the reference checkpoint could produce.
    For manual healing, follow **Continue to healing**. On the Heal tab, provide
    training and separate evaluation text, check resources, then select
    **Start healing**. The next-step bar also offers the prompt test afterward.
@@ -121,7 +134,7 @@ calculated plan.
 | Layers in the block | Number of consecutive source layers copied together. Start with 1 when using the target-size helper. |
 | Additional block copies | Extra repeats of that block. A block of 4 copied 2 additional times adds 8 layers. |
 | Identity residuals | Recommended initial behavior-preservation mode; the worker checks source probe output before saving. Training and evaluation are still needed. |
-| Copy existing weights | Reapply the original copied weights at their new positions. Outputs can change immediately; use for depth-stacking experiments followed by healing. |
+| Copy existing weights | Reapply the original copied weights at their new positions. The expansion must pass generation checks before it is available for healing. |
 
 There is **no fixed model-size ceiling** or one-time expansion limit. Complete
 layers determine reachable sizes; embeddings and the output head do not grow.
@@ -129,12 +142,32 @@ The same ratio of layer counts and total parameters therefore generally differs.
 Expand a completed checkpoint again when desired. Each growth operation records
 its own source and newest inserted layer positions.
 
-Resource estimates and current RAM/disk availability determine whether a run can
-start. Expansion uses CPU float32 weights for predictable serialization. A Hub
+Resource estimates and current RAM, GPU memory, and disk availability determine
+whether a run can start. Expansion streams separate SafeTensors shards at their
+source precision. Reload verification uses available GPU memory, CPU RAM, and
+temporary disk offload, with each budget checked separately. A Hub
 download also consumes cache space. Estimates cannot guarantee that an operating
 system or competing workload will leave enough resources throughout the run.
-The expansion RAM estimate already includes a 60% allowance plus 1 GiB; it is
-compared directly with currently available RAM without another 15% reservation.
+If a GPU rejects a verification allocation, the worker retries both probes
+using CPU RAM and temporary disk offload as needed.
+Heal accepts UTF-8 JSON and JSONL alongside plain text. Choose a local file
+in either dataset field to upload it in chunks, or enter a mounted path.
+Keep a separate evaluation file. JSON can hold a top-level
+array or a single array named `data`, `records`, `examples`, or `train`.
+JSONL uses one record per line. Each record can contain `text`, `content`,
+`code`, `messages`, instruction/output, or prompt/completion. Heal converts
+those records to text as it reads them. Training uses the checkpoint precision
+and the optimizer strategy shown by preflight.
+Build Reallexi dataset records the selected checkpoint. Optional automatic
+healing uses the collected files with that checkpoint and its selected
+training scope. Use this dataset for healing applies the collected files
+explicitly when other files are already selected.
+Prompt tests load at the saved weight precision and use GPU memory, CPU memory,
+and temporary disk offload as needed. If a GPU allocation fails, the isolated
+prompt worker can retry using CPU memory and disk. The Review tab shows the
+running test and its completion.
+The expansion RAM estimate includes working buffers and headroom for the
+largest tensor. The output preflight also checks space for temporary offload.
 The worker checks again before loading, and a blocked check reports both required
 and available memory. Growing an expanded checkpoint uses the same supported
 recipe and creates a new output without changing the selected parent.
@@ -310,6 +343,9 @@ to the verified Hugging Face base.
 - **Non-finite loss/weights:** the run fails without publishing its partial
   checkpoint. Review the corpus, source checkpoint, and learning rate, then
   create another run from the preserved parent.
+- **Generation check failed:** Model Surgery blocks publication when the
+  candidate produces no visible text or loses a verified source answer on the
+  arithmetic check. Review the model output separately from held-out loss.
 - **Cancellation:** requested cancellation is checked between loading/saving
   stages and training microsteps. A large download or save must return before
   cancellation takes effect. Partial output remains in that run's folder and

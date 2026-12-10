@@ -10,6 +10,7 @@ import importlib
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +22,8 @@ MODULE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = MODULE_ROOT.parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+from backend.workstation_paths import mounted_workstation_path
+
 surgery = importlib.import_module("extensions.plugins.model-surgery.backend.surgery")
 healing = importlib.import_module("extensions.plugins.model-surgery.backend.healing")
 inventory = importlib.import_module("extensions.plugins.model-surgery.backend.inventory")
@@ -41,8 +44,30 @@ DATA_ROOT = PROJECT_ROOT / "backend/data"
 STORE = DATA_ROOT / "model-surgery"
 
 
+def shared_model_data_root():
+    settings = inventory.metadata(DATA_ROOT / "workstation-library.json")
+    shared_path = os.getenv("REALLEXI_SHARED_MODEL_DATA_DIR") or settings.get("shared_model_data_dir")
+    if not isinstance(shared_path, str) or not shared_path:
+        return None
+    shared = Path(shared_path).resolve()
+    return shared if shared != DATA_ROOT.resolve() and shared.is_dir() else None
+
+
 def model_library(directory=None):
-    return inventory.discover(PROJECT_ROOT, DATA_ROOT, STORE, directory)
+    local = inventory.discover(PROJECT_ROOT, DATA_ROOT, STORE, mounted_workstation_path(directory) if directory else None)
+    shared = shared_model_data_root()
+    if shared is None:
+        return local
+    common = inventory.discover(
+        PROJECT_ROOT, shared, shared / "model-surgery", local_roots=[], hub_roots=[shared / "huggingface/hub"],
+    )
+    seen = {entry["id"] for entry in local["models"]}
+    local["models"].extend(entry for entry in common["models"] if entry["id"] not in seen)
+    local["eligible_count"] = sum(entry["eligible"] for entry in local["models"])
+    for root in common["roots"]:
+        local["roots"].append({**root, "label": f"Shared {root['label'].lower()}"})
+    local["warnings"] = list(dict.fromkeys(local["warnings"] + common["warnings"]))
+    return local
 
 
 def job_path(value):
@@ -100,6 +125,44 @@ def jobs():
     return sorted(result, key=lambda item: item["created_at"], reverse=True)
 
 
+def parent_stores():
+    shared = shared_model_data_root()
+    return (STORE, shared / "model-surgery") if shared is not None else (STORE,)
+
+
+def verified_parent(directory):
+    state = inventory.metadata(directory / "status.json")
+    output = "expanded" if str(state.get("stage", "")).startswith("healing_") else "model"
+    checkpoint, evidence = inventory.training_checkpoint(
+        directory.parent, f"{inventory.TRAINING_KEY_PREFIX}{directory.name}:{output}",
+    )
+    architecture = evidence.get("base_model_type") or inventory.metadata(checkpoint / "config.json").get("model_type")
+    return {"id": directory.name, "operation": state["operation"], "created_at": state.get("created_at", 0),
+            "model_path": str(checkpoint), "architecture": architecture, "evidence": evidence}
+
+
+def parent_checkpoints():
+    result = {}
+    for store in parent_stores():
+        for directory in store.glob("*"):
+            if directory.name not in result and re.fullmatch(r"[0-9a-f]{32}", directory.name):
+                try:
+                    result[directory.name] = verified_parent(directory)
+                except (OSError, ValueError):
+                    continue
+    return sorted(result.values(), key=lambda item: item["created_at"], reverse=True)
+
+
+def selected_parent(value):
+    identifier = job_path(value).name
+    for store in parent_stores():
+        try:
+            return verified_parent(store / identifier)
+        except (OSError, ValueError):
+            continue
+    raise ValueError("Choose a completed Model Surgery checkpoint that passed verification.")
+
+
 def preserve_expansion(directory, state, stage, message):
     expanded = directory / "expanded"
     if not (expanded / "model_surgery.json").is_file():
@@ -126,7 +189,7 @@ def normalize(body):
     if operation not in {"expand", "heal", "probe"}:
         raise ValueError("Choose expansion, healing, or a prompt test.")
     if operation == "expand":
-        request = {"operation": operation, "source": str(body.get("source") or "").strip(),
+        request = {"operation": operation, "source": mounted_workstation_path(str(body.get("source") or "").strip()),
                 "revision": str(body.get("revision") or "main").strip(),
                 "first": surgery.integer(body.get("first", 0), "First layer", 0),
                 "count": surgery.integer(body.get("count", 1), "Block layers"),
@@ -138,11 +201,7 @@ def normalize(body):
                 raise ValueError("Provide the healing recipe before starting automatic healing.")
             request["healing_recipe"] = healing_recipe(recipe)
         return request
-    parent = job_status(job_path(body.get("parent_id")))
-    if parent["status"] != "completed":
-        raise ValueError("Select a completed, verified surgery checkpoint first.")
-    if parent["operation"] == "probe":
-        raise ValueError("Select a checkpoint, rather than a prompt-test result.")
+    parent = selected_parent(body.get("parent_id"))
     if operation == "probe":
         prompt = str(body.get("prompt") or "").strip()
         if not prompt:
@@ -177,7 +236,7 @@ def preflight(body):
         plan = expansion_preflight(request, STORE)
         request["revision"] = plan["revision"]
     elif request["operation"] == "heal":
-        plan = healing.preflight(request, STORE)
+        plan = healing.preflight(request, STORE, preview=True)
         # Preserve automatic intent and the preferred device in the recipe.
         # The isolated worker chooses again using current free memory.
     else:
@@ -186,14 +245,7 @@ def preflight(body):
 
 
 def probe_inputs(tokenizer, request):
-    prompt = request["prompt"]
-    chat = request.get("prompt_format", "auto") == "auto" and bool(tokenizer.chat_template)
-    if chat:
-        prompt = tokenizer.apply_chat_template([{"role": "user", "content": prompt}],
-                                               tokenize=False, add_generation_prompt=True)
-    inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=not chat)
-    inputs.pop("token_type_ids", None)
-    return inputs, "chat" if chat else "raw"
+    return surgery.prompt_inputs(tokenizer, request["prompt"], request.get("prompt_format", "auto"))
 
 
 def probe_preflight(request, root):
@@ -204,13 +256,8 @@ def probe_preflight(request, root):
     length = inputs["input_ids"].shape[-1]
     if length + request["max_new_tokens"] > config.max_position_embeddings:
         raise ValueError("Prompt plus output exceeds the model context window. Shorten the prompt or output.")
-    evidence = surgery.read_json(Path(request["source"]) / "model_surgery.json")
-    capacity = surgery.resources(root)
-    ram_gb = evidence["expanded_parameters"] * 4 / surgery.GIB * 1.6 + 1
-    available = capacity.get("memory_available_gb", 0)
-    blockers = [] if ram_gb <= available else [f"Prompt testing needs about {ram_gb:.2f} GiB backend RAM including headroom; {available:.2f} GiB is available now."]
-    return {"ready": not blockers, "blockers": blockers, "estimated_ram_gb": ram_gb, "resources": capacity,
-            "prompt_format": prompt_format, "prompt_tokens": length}
+    plan = surgery.prompt_inference_plan(request["source"], root, config, length + request["max_new_tokens"])
+    return {**plan, "prompt_format": prompt_format, "prompt_tokens": length}
 
 
 def refuse_active_training():
@@ -256,16 +303,87 @@ def create_job(body, check=lambda: None):
 
 
 def save_dataset(body):
+    if body.get("upload"):
+        return upload_dataset_chunk(body)
     text = body.get("text")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Choose a nonempty UTF-8 text or Markdown file.")
     if len(text.encode("utf-8")) > 16 * 1024 * 1024:
         raise ValueError("For files larger than 16 MiB, use a mounted local file path.")
+    suffix = str(body.get("suffix", ".txt")).lower()
+    if suffix not in {".txt", ".md", ".json", ".jsonl", ".ndjson"}:
+        raise ValueError("Choose a TXT, Markdown, JSON, or JSONL dataset.")
     directory = STORE / "datasets"
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{uuid.uuid4().hex}.txt"
+    path = directory / f"{uuid.uuid4().hex}{suffix}"
     path.write_text(text, encoding="utf-8")
     return {"path": str(path), "bytes": path.stat().st_size}
+
+
+def upload_dataset_chunk(body):
+    import binascii
+
+    directory = STORE / "datasets"
+    directory.mkdir(parents=True, exist_ok=True)
+    action = body["upload"]
+    if action == "start":
+        suffix = str(body.get("suffix", "")).lower()
+        if suffix not in {".txt", ".md", ".json", ".jsonl", ".ndjson"}:
+            raise ValueError("Choose a TXT, Markdown, JSON, or JSONL dataset.")
+        size = surgery.integer(body.get("size"), "File size")
+        if size > shutil.disk_usage(directory).free:
+            raise ValueError("There is not enough free workspace storage for this dataset.")
+        identifier = uuid.uuid4().hex
+        (directory / f"{identifier}.part").touch(exist_ok=False)
+        surgery.write_json(directory / f"{identifier}.upload.json", {"size": size, "suffix": suffix})
+        return {"upload_id": identifier, "offset": 0}
+
+    identifier = str(body.get("upload_id", ""))
+    if not re.fullmatch(r"[0-9a-f]{32}", identifier):
+        raise ValueError("Choose a valid dataset upload.")
+    metadata = directory / f"{identifier}.upload.json"
+    partial = directory / f"{identifier}.part"
+    # Each runtime API import can create a new plugin module. Use the shared
+    # worker lock so claims and writes for the same file are serialized.
+    from filelock import FileLock
+    with FileLock(str(directory / ".dataset-upload.lock"), timeout=12):
+        if not metadata.is_file():
+            if action == "finish":
+                saved = next((path for path in directory.glob(f"{identifier}.*") if path.suffix != ".part"), None)
+                if saved is not None:
+                    return {"path": str(saved), "bytes": saved.stat().st_size}
+            raise ValueError("The dataset upload has expired. Select the file again.")
+        spec = surgery.read_json(metadata)
+        if action == "cancel":
+            partial.unlink(missing_ok=True)
+            metadata.unlink()
+            return {"cancelled": True}
+        offset = partial.stat().st_size
+        if action == "chunk":
+            requested = surgery.integer(body.get("offset"), "Upload offset", 0)
+            encoded = body.get("data")
+            if not isinstance(encoded, str) or len(encoded) > 1_400_000:
+                raise ValueError("Invalid dataset upload chunk.")
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error) as error:
+                raise ValueError("Invalid dataset upload chunk.") from error
+            if data and requested < offset and requested + len(data) == offset:
+                with partial.open("rb") as stream:
+                    stream.seek(requested)
+                    if stream.read(len(data)) == data:
+                        return {"offset": offset}
+            if not data or requested != offset or offset + len(data) > spec["size"]:
+                raise ValueError("Dataset upload is out of order or exceeds the selected file size.")
+            with partial.open("ab") as stream:
+                stream.write(data)
+            return {"offset": offset + len(data)}
+        if action == "finish" and offset == spec["size"]:
+            path = directory / (identifier + spec["suffix"])
+            partial.replace(path)
+            metadata.unlink()
+            return {"path": str(path), "bytes": offset}
+        raise ValueError("The dataset upload has not received the complete file.")
 
 
 def website_build(body):
@@ -285,17 +403,23 @@ def website_build(body):
         raise ValueError("Supply at most 100 additional public Reallexi subdomain URLs.")
     auto_train = body.get("auto_train") is True
     recipe = body.get("healing_recipe") or {}
+    if not isinstance(recipe, dict):
+        raise ValueError("Provide valid healing settings for the dataset.")
+    parent_id = recipe.get("parent_id")
+    parent = selected_parent(parent_id) if parent_id else None
     if auto_train:
         if recipe.get("data_rights_confirmed") is not True:
             raise ValueError("Confirm source rights and held-out separation before automatic training.")
-        parent = job_status(job_path(recipe.get("parent_id")))
-        if parent["status"] != "completed" or parent["operation"] == "probe":
-            raise ValueError("Choose a verified parent checkpoint before automatic training.")
-        healing.options(recipe)
+        if parent is None:
+            raise ValueError("Choose a verified checkpoint for automatic healing.")
+        recipe = {**healing.options(recipe), "operation": "heal", "parent_id": parent["id"], "data_rights_confirmed": True}
     identifier = uuid.uuid4().hex
     directory = root / identifier
     directory.mkdir()
     state = {"id": identifier, "status": "queued", "message": "Starting public website collection", "created_at": time.time()}
+    if parent:
+        state["parent_id"] = parent["id"]
+        state["parent_name"] = parent["evidence"].get("model_name") or surgery.lexi_name(parent["evidence"]["expanded_parameters"])
     surgery.write_json(directory / "request.json", {"max_pages": max_pages, "seeds": seeds, "auto_train": auto_train, "healing_recipe": recipe})
     surgery.write_json(directory / "dataset-status.json", state)
     try:
@@ -327,6 +451,18 @@ def website_status(body):
                 state.update(status="failed", message="Dataset worker exited. Start a fresh snapshot; previous datasets are preserved.")
     if body.get("cancel") is True and state["status"] in {"queued", "running"}:
         (directory / "cancel").touch(exist_ok=True)
+    if body.get("parent_id"):
+        from filelock import FileLock
+        parent = selected_parent(body["parent_id"])
+        with FileLock(str(directory / ".checkpoint-link.lock"), timeout=12):
+            state = surgery.read_json(directory / "dataset-status.json")
+            if state["status"] != "completed":
+                raise ValueError("Wait for dataset collection to complete before selecting its checkpoint.")
+            if state.get("parent_id") and state["parent_id"] != parent["id"]:
+                raise ValueError("This dataset is already linked to a different verified checkpoint.")
+            state["parent_id"] = parent["id"]
+            state["parent_name"] = parent["evidence"].get("model_name") or surgery.lexi_name(parent["evidence"]["expanded_parameters"])
+            surgery.write_json(directory / "dataset-status.json", state)
     if body.get("download") is True:
         if state["status"] != "completed":
             raise ValueError("Wait for a completed dataset before downloading.")
@@ -367,13 +503,13 @@ def run_api_route(payload, context):
         snapshots = list((STORE / "datasets").glob("*/dataset-status.json"))
         latest = max(snapshots, key=lambda path: path.stat().st_mtime) if snapshots else None
         return {"architectures": sorted(surgery.SUPPORTED), "resources": surgery.resources(STORE),
-                "jobs": jobs(), "model_library": model_library(),
+                "jobs": jobs(), "parent_checkpoints": parent_checkpoints(), "model_library": model_library(),
                 "website_dataset": website_status({"id": latest.parent.name}) if latest else None,
                 "help_url": "https://github.com/ddkits/reallexi-ai-model-builder/blob/main/docs/MODEL_SURGERY.md"}
     if route in {"models-list", "models-scan"}:
         return model_library(body.get("directory"))
     if route == "jobs-list":
-        return {"jobs": jobs()}
+        return {"jobs": jobs(), "parent_checkpoints": parent_checkpoints()}
     if route == "preflight":
         return preflight(body)
     if route == "jobs-create":

@@ -311,11 +311,12 @@ def run_build(directory):
             plugin = importlib.import_module("extensions.plugins.model-surgery.backend.plugin")
             plugin.STORE, plugin.DATA_ROOT = directory.parents[1], directory.parents[2]
             try:
-                recipe = {**settings["healing_recipe"], "train_file": result["train_file"], "eval_file": result["eval_file"], "train_scope": "full"}
+                recipe = {**settings["healing_recipe"], "operation": "heal",
+                          "train_file": result["train_file"], "eval_file": result["eval_file"]}
                 result["healing_job"] = plugin.create_job(recipe, check=check)["id"]
             except Exception as error:
                 result["training_blocker"] = str(error)
-        update(status="completed", result=result, message="Dataset saved" + ("; full-model healing queued" if result.get("healing_job") else "; training blocked" if result.get("training_blocker") else " for reuse"))
+        update(status="completed", result=result, message="Dataset saved" + ("; healing queued" if result.get("healing_job") else "; training blocked" if result.get("training_blocker") else " for reuse"))
     except Exception as error:
         update(status="cancelled" if isinstance(error, InterruptedError) else "failed", message=str(error))
 

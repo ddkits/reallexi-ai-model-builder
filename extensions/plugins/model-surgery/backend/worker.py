@@ -78,7 +78,7 @@ def run_job(job_dir):
                     progress(stage="evaluating_source", message="Measuring held-out loss on the starting checkpoint")
                     evaluation = recipe["eval_file"]
                     digest = healing.file_hash(evaluation)
-                    result = healing.evaluate(model, tokenizer, evaluation, recipe["sequence_length"], recipe["eval_blocks"], "cpu", check)
+                    result = healing.evaluate(model, tokenizer, evaluation, recipe["sequence_length"], recipe["eval_blocks"], surgery.input_device(model), check)
                     if healing.file_hash(evaluation) != digest:
                         raise ValueError("The evaluation file changed while measuring source loss.")
                     return {"evaluation": result, "eval_sha256": digest}
@@ -106,25 +106,21 @@ def run_job(job_dir):
                 plan = plugin.probe_preflight(request, job_dir)
                 if not plan["ready"]:
                     raise ValueError(" ".join(plan["blockers"]))
-                progress(stage="testing", message="Generating a deterministic prompt sample on CPU")
-                import torch
-                from transformers import StoppingCriteria, StoppingCriteriaList
-                class CheckCancellation(StoppingCriteria):
-                    def __call__(self, input_ids, scores, **kwargs):
-                        check()
-                        return False
-                model, tokenizer = surgery.load_model(request["source"])
-                model.eval()
-                inputs, prompt_format = plugin.probe_inputs(tokenizer, request)
-                with torch.inference_mode():
-                    output = model.generate(**inputs, max_new_tokens=request["max_new_tokens"], do_sample=False,
-                        pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
-                        stopping_criteria=StoppingCriteriaList([CheckCancellation()]))
+                progress(stage="testing", message="Generating a prompt sample with automatic GPU, RAM, and disk placement")
+                def generate(model, tokenizer):
+                    return surgery.generate_completion(model, tokenizer, request["prompt"], request.get("prompt_format", "auto"),
+                                                       request["max_new_tokens"], check)
+                (completion, prompt_format), used_cpu_retry = surgery.run_prompt_inference(
+                    request["source"], job_dir, plan["budget"], generate, check, progress)
+                visible = surgery.has_visible_completion(completion)
                 evidence = {"prompt": request["prompt"], "prompt_format": prompt_format,
-                            "completion": tokenizer.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True),
+                            "completion": completion if visible else "", "used_cpu_fallback": used_cpu_retry,
+                            "visible_completion": visible,
                             "quality_validated": False}
                 check()
-                state.update(status="completed", stage="completed", message="Prompt sample ready for review", evidence=evidence, updated_at=time.time())
+                state.update(status="completed" if visible else "failed", stage="completed" if visible else "no_visible_text",
+                             message="Prompt sample ready for review" if visible else "Prompt test failed. The model generated no visible text.",
+                             evidence=evidence, updated_at=time.time())
                 surgery.write_json(job_dir / "status.json", state)
                 return
             check()
