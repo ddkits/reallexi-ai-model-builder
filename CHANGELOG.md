@@ -2,6 +2,20 @@
 
 Copyright (c) 2026 Reallexi LLC. All rights reserved.
 
+## 1.4.31 — 2026-12-21
+
+- Lexi Studio jobs that fail or are cancelled can be retried as a new job from the Jobs tab, and image LoRA training resumes from its last checkpoint instead of starting over. The parent job and its artifacts are left unchanged.
+- Lexi image training saves a resumable checkpoint periodically, on cancellation and before it stops on an error. It recovers from GPU memory faults caused by other programs sharing the GPU, including cuBLAS workspace allocation failures, by reducing the micro batch and retrying.
+- A failed Lexi job now reports the error and a recovery hint in its status, and the Jobs tab shows each job's worker log.
+
+## 1.4.30 — 2026-12-21
+
+- Test & Compare in Trained Models compares trained outputs against the locally available original checkpoint and additional trained models with shared generation settings.
+- Text and code exports include a portable comparison page and local inference launcher, training examples, before/after evaluation, progress charts, and downloadable benchmark results with manual quality ratings.
+- Hugging Face model cards and static Spaces link to portable tests, show training evidence and distinguish training-source measurements from independent benchmarks.
+- The local Hugging Face workspace shows repository inventory, card previews, model details, and evaluation-file downloads in one place.
+- Update frontend and Pages dependency locks to audited patch releases.
+
 ## 1.4.29 — 2026-12-09
 
 - Governance: every trained text and code model is governed by the Reallexi Ethics rules group. The training form inspects the rules a base model already carries (chat templates, model cards, use policies, licenses, token filters) so each one can be kept or removed.
