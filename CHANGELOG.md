@@ -2,6 +2,12 @@
 
 Copyright (c) 2026 Reallexi LLC. All rights reserved.
 
+## 1.4.32 — 2026-12-26
+
+- The Governance workspace and its approval controls are part of the free community profile. Approving policies and models needs an unlocked local Admin session, not a paid capability.
+- The Governance tab starts the local Admin session automatically when the installation allows it, and explains when the local API needs a restart to load the Governance routes.
+- The image, voice, video and 3D studios show where to put input files on Windows, macOS or Linux and which path to type. Input fields also accept the full path on your own computer.
+
 ## 1.4.31 — 2026-12-21
 
 - Lexi Studio jobs that fail or are cancelled can be retried as a new job from the Jobs tab, and image LoRA training resumes from its last checkpoint instead of starting over. The parent job and its artifacts are left unchanged.
