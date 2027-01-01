@@ -152,7 +152,16 @@ If a GPU rejects a verification allocation, the worker retries both probes
 using CPU RAM and temporary disk offload as needed.
 Heal accepts UTF-8 JSON and JSONL alongside plain text. Choose a local file
 in either dataset field to upload it in chunks, or enter a mounted path.
-Keep a separate evaluation file. JSON can hold a top-level
+Keep a separate evaluation file. If you only have one file, select
+**Create held-out split from training file**, or upload the training file while
+the held-out field is empty: the page splits it in the background and fills both
+fields. The split is deterministic. A hash of each record's normalized text (each
+paragraph, for TXT and Markdown) decides its side, so exact repeats never land on
+both sides, and repeats inside the held-out side are dropped. The held-out share
+is 0.5% to 10% of the file, capped at 32 MiB. After an automatic split, the
+original upload is removed because the two new files replace it. A mounted source
+file is never removed. Check and Start both reject a held-out file whose contents
+match the training file. JSON can hold a top-level
 array or a single array named `data`, `records`, `examples`, or `train`.
 JSONL uses one record per line. Each record can contain `text`, `content`,
 `code`, `messages`, instruction/output, or prompt/completion. Heal converts
@@ -254,8 +263,9 @@ Chunking data/state does not remove the resident-weight minimum, so 1 GiB of
 total system RAM cannot train an arbitrary model. No model or scope is reduced.
 
 Select **Heal this checkpoint** in history. Provide UTF-8 `.txt` or `.md` files
-for training and separate held-out evaluation. Small files up to 16 MiB each can
-be uploaded from the page. Larger corpora use mounted backend-accessible paths.
+for training and separate held-out evaluation, or create the held-out file from
+the training file as described above. Files of any size can be uploaded from the
+page in chunks. Larger corpora use mounted backend-accessible paths.
 The source checkout mounts `local-inputs/` read-only at `/app/local-inputs/`.
 The public package provides the same mount. Paths inside a container refer to
 that container, not to an arbitrary host directory.

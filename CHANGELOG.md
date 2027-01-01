@@ -2,6 +2,13 @@
 
 Copyright (c) 2026 Reallexi LLC. All rights reserved.
 
+## 1.4.33 — 2027-01-01
+
+- Model Surgery keeps a held-out split for evaluation, and a job whose worker process id was reused by another program is reported as stopped instead of running.
+- Models built by Admin extensions appear in Trained Models next to fine-tuned models, so they can be tested, retrained as a new job and reused as a base model.
+- Extension training workers resume a crashed training stage from their last save point and retry before they report a failure.
+- Extension jobs and their models live in one shared store, so a model trained on the local Docker runtime or the peer GPU runtime is listed and reused by both.
+
 ## 1.4.32 — 2026-12-26
 
 - The Governance workspace and its approval controls are part of the free community profile. Approving policies and models needs an unlocked local Admin session, not a paid capability.

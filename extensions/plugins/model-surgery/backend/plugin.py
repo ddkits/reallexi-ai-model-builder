@@ -77,9 +77,18 @@ def job_path(value):
     return STORE / value
 
 
-def process_alive(pid):
+def process_alive(pid, marker=None):
+    """True while pid runs. With a marker (the run folder name), the process must also
+    name it on its command line, so a PID reused after a restart is not mistaken for the worker."""
     if not pid:
         return False
+    if marker and os.name != "nt":
+        try:
+            return marker in Path(f"/proc/{int(pid)}/cmdline").read_bytes().decode("utf-8", "replace")
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
     if os.name == "nt":
         kernel = ctypes.windll.kernel32
         kernel.OpenProcess.restype = ctypes.c_void_p
@@ -105,7 +114,7 @@ def job_status(directory):
     if state["status"] in {"queued", "running"}:
         process_file = directory / "process.json"
         pid = state.get("pid") or (surgery.read_json(process_file).get("pid") if process_file.exists() else None)
-        if pid and not process_alive(pid):
+        if pid and not process_alive(pid, directory.name):
             # A worker can exit between reading status and probing the PID.
             state = surgery.read_json(directory / "status.json")
             if state["status"] in {"queued", "running"}:
@@ -219,9 +228,7 @@ def expansion_preflight(request, root):
         raise ValueError("Choose identity or copied initialization.")
     plan = surgery.inspect(request, root)
     if recipe := request.get("healing_recipe"):
-        train, evaluation = healing.validate_data(recipe)
-        if healing.file_hash(train) == healing.file_hash(evaluation):
-            raise ValueError("Training and evaluation files have identical contents. Use genuinely held-out text.")
+        healing.validate_data(recipe)
         training = healing.preflight({**recipe, "source": request["source"], "revision": plan["revision"]}, root, plan)
         plan["healing"] = training
         plan["blockers"] = list(dict.fromkeys([*plan["blockers"], *training["blockers"]]))
@@ -305,19 +312,69 @@ def create_job(body, check=lambda: None):
 def save_dataset(body):
     if body.get("upload"):
         return upload_dataset_chunk(body)
+    if body.get("split"):
+        return split_dataset(body)
+    if body.get("split_status"):
+        return split_status(body)
     text = body.get("text")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("Choose a nonempty UTF-8 text or Markdown file.")
     if len(text.encode("utf-8")) > 16 * 1024 * 1024:
         raise ValueError("For files larger than 16 MiB, use a mounted local file path.")
     suffix = str(body.get("suffix", ".txt")).lower()
-    if suffix not in {".txt", ".md", ".json", ".jsonl", ".ndjson"}:
+    if suffix not in healing.DATASET_SUFFIXES:
         raise ValueError("Choose a TXT, Markdown, JSON, or JSONL dataset.")
     directory = STORE / "datasets"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{uuid.uuid4().hex}{suffix}"
     path.write_text(text, encoding="utf-8")
     return {"path": str(path), "bytes": path.stat().st_size}
+
+
+# Held-out split tasks live on the cached surgery module: this entry point is re-run for every route.
+if not hasattr(surgery, "_split_tasks"):
+    surgery._split_tasks, surgery._split_tasks_lock = {}, threading.Lock()
+SPLITS, SPLITS_LOCK = surgery._split_tasks, surgery._split_tasks_lock
+
+
+def split_dataset(body):
+    """Create a held-out file from one training file in the background; poll with split_status."""
+    directory = STORE / "datasets"
+    directory.mkdir(parents=True, exist_ok=True)
+    source = Path(mounted_workstation_path(str(body.get("split") or "").strip()))
+    if not source.is_file() or source.suffix.lower() not in healing.DATASET_SUFFIXES or source.stat().st_size == 0:
+        raise ValueError("Choose a nonempty TXT, Markdown, JSON, or JSONL training file to split.")
+    fraction = body.get("fraction")
+    fraction = None if fraction in (None, "") else float(fraction)
+    remove_source = body.get("remove_source") is True and source.parent.resolve() == directory.resolve()
+    with SPLITS_LOCK:
+        if any(task["status"] == "running" for task in SPLITS.values()):
+            raise ValueError("A held-out split is already running. Wait for it to finish.")
+        identifier = uuid.uuid4().hex
+        task = SPLITS[identifier] = {"split_id": identifier, "status": "running", "bytes": source.stat().st_size,
+                                     "started_at": time.time()}
+
+    def work():
+        try:
+            result = healing.split_dataset(source, directory, fraction=fraction)
+            if remove_source:
+                source.unlink(missing_ok=True)
+                result["source_removed"] = True
+            task.update(status="completed", result=result, finished_at=time.time())
+        except Exception as problem:  # reported to the UI through split_status
+            task.update(status="failed", error=str(problem), finished_at=time.time())
+
+    threading.Thread(target=work, name=f"model-surgery-split-{identifier[:8]}", daemon=True).start()
+    return dict(task)
+
+
+def split_status(body):
+    identifier = str(body.get("split_status") or "")
+    with SPLITS_LOCK:
+        task = SPLITS.get(identifier)
+        if task is None:
+            raise ValueError("This held-out split is no longer known. The local API may have restarted; start the split again.")
+        return dict(task)
 
 
 def upload_dataset_chunk(body):
@@ -328,7 +385,7 @@ def upload_dataset_chunk(body):
     action = body["upload"]
     if action == "start":
         suffix = str(body.get("suffix", "")).lower()
-        if suffix not in {".txt", ".md", ".json", ".jsonl", ".ndjson"}:
+        if suffix not in healing.DATASET_SUFFIXES:
             raise ValueError("Choose a TXT, Markdown, JSON, or JSONL dataset.")
         size = surgery.integer(body.get("size"), "File size")
         if size > shutil.disk_usage(directory).free:
@@ -393,7 +450,7 @@ def website_build(body):
         existing = surgery.read_json(status_file)
         pid_file = status_file.with_name("process.json")
         pid = surgery.read_json(pid_file).get("pid") if pid_file.exists() else None
-        if existing.get("status") in {"queued", "running"} and process_alive(pid):
+        if existing.get("status") in {"queued", "running"} and process_alive(pid, status_file.parent.name):
             raise ValueError("A website dataset collection is already active. Refresh its progress first.")
     max_pages = surgery.integer(body.get("max_pages", 500), "Page budget", 2)
     if max_pages > 10000:
@@ -445,7 +502,7 @@ def website_status(body):
     state = surgery.read_json(directory / "dataset-status.json")
     if state["status"] in {"queued", "running"}:
         process = surgery.read_json(directory / "process.json") if (directory / "process.json").exists() else {}
-        if process.get("pid") and not process_alive(process["pid"]):
+        if process.get("pid") and not process_alive(process["pid"], identifier):
             state = surgery.read_json(directory / "dataset-status.json")
             if state["status"] in {"queued", "running"}:
                 state.update(status="failed", message="Dataset worker exited. Start a fresh snapshot; previous datasets are preserved.")

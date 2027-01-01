@@ -104,6 +104,7 @@ function updateButtons() {
   document.querySelector('#heal-form button[type=submit]').disabled = state.busy || !state.connected || !$('heal-parent').value;
   document.querySelector('#probe-form button[type=submit]').disabled = state.busy || !state.connected || Boolean(active());
   for (const prefix of ['train','eval']) $(`${prefix}-upload`).disabled = state.busy || !state.connected;
+  if ($('eval-split')) $('eval-split').disabled = state.busy || !state.connected || !$('train-file').value.trim();
   $('revision').disabled = state.busy || Boolean(state.selectedModel);
   document.querySelectorAll('[data-growth]').forEach((button) => { button.disabled = state.busy || !state.plan; });
   if ($('website-build')) {
@@ -434,12 +435,35 @@ async function sendDatasetChunk(body) {
     }
   }
 }
+async function splitTraining(removeSource = false) {
+  const source = $('train-file').value.trim();
+  if (!source) throw new Error('Choose or upload a training file first.');
+  const status = $('eval-upload-status');
+  status.textContent = 'Creating a held-out split from the training file…';
+  let task = await request('dataset', 'POST', {split: source, remove_source: removeSource});
+  const started = Date.now();
+  while (task.status === 'running') {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    task = await sendDatasetChunk({split_status: task.split_id});
+    status.textContent = `Creating a held-out split · ${Math.round((Date.now() - started) / 1000)} s`;
+  }
+  if (task.status !== 'completed') { status.textContent = task.error || 'The held-out split failed.'; throw new Error(task.error || 'The held-out split failed.'); }
+  const {train, eval: held} = task.result;
+  $('train-file').value = train.path;
+  $('eval-file').value = held.path;
+  $('train-upload-status').textContent = `Training split · ${train.records.toLocaleString()} records`;
+  status.textContent = `Held-out split · ${held.records.toLocaleString()} records, kept out of training`
+    + (task.result.duplicates_dropped ? ` · ${task.result.duplicates_dropped.toLocaleString()} repeats dropped` : '');
+  healingRecipeChanged();
+}
+$('eval-split')?.addEventListener('click', () => action(() => splitTraining(false)));
+$('train-file').addEventListener('input', updateButtons);
 for (const prefix of ['train','eval']) $(`${prefix}-upload`).addEventListener('change', () => action(async () => {
   const picker = $(`${prefix}-upload`);
   const file = picker.files[0]; if (!file) return;
   const status = $(`${prefix}-upload-status`);
   status.textContent = `Preparing ${file.name}…`;
-  let uploadId;
+  let uploadId, uploaded = false;
   try {
     const suffix = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
     const session = await sendDatasetChunk({upload:'start', size:file.size, suffix});
@@ -459,12 +483,14 @@ for (const prefix of ['train','eval']) $(`${prefix}-upload`).addEventListener('c
     $(`${prefix}-file`).value = result.path;
     status.textContent = `Ready · ${file.name}`;
     healingRecipeChanged();
+    uploaded = true;
   } catch (problem) {
     if (uploadId) await request('dataset', 'POST', {upload:'cancel', upload_id:uploadId}).catch(() => {});
     status.textContent = problem.message;
   } finally {
     picker.value = '';
   }
+  if (uploaded && prefix === 'train' && !$('eval-file').value.trim()) await splitTraining(true);
 }));
 $('probe-form').addEventListener('submit', (event) => { event.preventDefault(); action(async () => {
   const result = $('probe-result');

@@ -9,10 +9,14 @@ import importlib
 import json
 import math
 import shutil
+import uuid
 from pathlib import Path
 
 surgery = importlib.import_module("extensions.plugins.model-surgery.backend.surgery")
 phases = importlib.import_module("extensions.plugins.model-surgery.backend.phases")
+
+DATASET_SUFFIXES = frozenset({".txt", ".md", ".json", ".jsonl", ".ndjson"})
+SPLIT_EVAL_LIMIT = 32 * 1024 * 1024
 
 
 def options(request):
@@ -48,10 +52,13 @@ def file_hash(path):
 def validate_data(request, *, require_rights=True):
     train, evaluation = Path(request["train_file"]), Path(request["eval_file"])
     for path in (train, evaluation):
-        if not path.is_file() or path.suffix.lower() not in {".txt", ".md", ".json", ".jsonl", ".ndjson"} or path.stat().st_size == 0:
+        if not path.is_file() or path.suffix.lower() not in DATASET_SUFFIXES or path.stat().st_size == 0:
             raise ValueError("Use nonempty UTF-8 TXT, Markdown, JSON, or JSONL files for training and held-out evaluation.")
     if train.resolve() == evaluation.resolve():
         raise ValueError("Use a separate held-out evaluation file.")
+    if train.stat().st_size == evaluation.stat().st_size and file_hash(train) == file_hash(evaluation):
+        raise ValueError("Training and evaluation files have identical contents. Use genuinely held-out text, "
+                         "or create a held-out split from the training file.")
     if require_rights and not request.get("data_rights_confirmed"):
         raise ValueError("Confirm that you have permission to train on the selected text.")
     return train, evaluation
@@ -165,6 +172,101 @@ def text_chunks(path, check):
             raise ValueError("Invalid JSONL record. Each nonempty line must be valid JSON.") from error
         if not found:
             raise ValueError("The JSON dataset needs text, content, code, messages, instruction/output, or prompt/completion fields.")
+
+
+def split_records(path, check):
+    """Yield (key text, output text) pairs. JSON keeps each record; text keeps each paragraph."""
+    suffix = Path(path).suffix.lower()
+    with Path(path).open(encoding="utf-8-sig") as stream:
+        if suffix in {".jsonl", ".ndjson"}:
+            for number, line in enumerate(stream, 1):
+                if number % 4096 == 0:
+                    check()
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"Invalid JSONL record on line {number}. Each nonempty line must be valid JSON.") from error
+                yield row_text(row), line.rstrip("\r\n") + "\n"
+        elif suffix == ".json":
+            for row in json_rows(stream, check):
+                yield row_text(row), json.dumps(row, ensure_ascii=False) + "\n"
+        else:
+            lines = []
+            for number, line in enumerate(stream, 1):
+                if number % 4096 == 0:
+                    check()
+                if line.strip():
+                    lines.append(line)
+                elif lines:
+                    yield "".join(lines), "".join(lines) + "\n"
+                    lines = []
+            if lines:
+                yield "".join(lines), "".join(lines) + "\n"
+
+
+def split_dataset(source, directory, *, fraction=None, check=lambda: None):
+    """Write a deterministic train/held-out split of one dataset.
+
+    Each record or paragraph goes to one side by a hash of its normalized text, so
+    exact repeats never land on both sides. Repeats inside the held-out side are
+    dropped. The held-out side stays at most SPLIT_EVAL_LIMIT bytes."""
+    source = Path(source)
+    if not source.is_file() or source.suffix.lower() not in DATASET_SUFFIXES or source.stat().st_size == 0:
+        raise ValueError("Choose a nonempty TXT, Markdown, JSON, or JSONL training file to split.")
+    size = source.stat().st_size
+    if fraction is None:
+        fraction = min(0.1, max(0.005, 16 * 1024 * 1024 / size))
+    fraction = float(fraction)
+    if not 0 < fraction <= 0.5:
+        raise ValueError("Use a held-out share above 0 and at most 0.5.")
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    if size + SPLIT_EVAL_LIMIT > shutil.disk_usage(directory).free:
+        raise ValueError("There is not enough free workspace storage to split this dataset.")
+    suffix = ".jsonl" if source.suffix.lower() == ".json" else source.suffix.lower()
+    identifier = uuid.uuid4().hex
+    paths = {side: directory / f"{identifier}-{side}{suffix}" for side in ("train", "eval")}
+    parts = {side: path.with_name(path.name + ".part") for side, path in paths.items()}
+    threshold = int(fraction * 2 ** 64)
+    held_out = set()
+    counts = {"train": 0, "eval": 0, "duplicates_dropped": 0}
+    written = {"train": 0, "eval": 0}
+    try:
+        with parts["train"].open("w", encoding="utf-8", newline="") as train, \
+                parts["eval"].open("w", encoding="utf-8", newline="") as evaluation:
+            for key, output in split_records(source, check):
+                normalized = " ".join(key.split())
+                if not normalized:
+                    continue
+                digest = hashlib.blake2b(normalized.encode("utf-8"), digest_size=16).digest()
+                if int.from_bytes(digest[:8], "big") < threshold:
+                    if digest in held_out:
+                        counts["duplicates_dropped"] += 1
+                        continue
+                    data = output.encode("utf-8")
+                    if written["eval"] + len(data) <= SPLIT_EVAL_LIMIT:
+                        held_out.add(digest)
+                        evaluation.write(output)
+                        written["eval"] += len(data)
+                        counts["eval"] += 1
+                        continue
+                train.write(output)
+                written["train"] += len(output.encode("utf-8"))
+                counts["train"] += 1
+        if not counts["train"] or not counts["eval"]:
+            raise ValueError("The training file has too few distinct records or paragraphs to split. "
+                             "Add more text or choose a separate held-out file.")
+        for side in ("train", "eval"):
+            parts[side].replace(paths[side])
+    except BaseException:
+        for path in (*parts.values(), *paths.values()):
+            path.unlink(missing_ok=True)
+        raise
+    return {"train": {"path": str(paths["train"]), "bytes": paths["train"].stat().st_size, "records": counts["train"]},
+            "eval": {"path": str(paths["eval"]), "bytes": paths["eval"].stat().st_size, "records": counts["eval"]},
+            "duplicates_dropped": counts["duplicates_dropped"], "fraction": fraction}
 
 
 def preflight(request, output_root, expansion=None, *, preview=False):

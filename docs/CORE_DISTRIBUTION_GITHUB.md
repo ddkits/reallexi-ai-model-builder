@@ -7,9 +7,9 @@ users install versioned runtime components from GitHub Packages and GHCR.
 
 ## Runtime Components
 
-* npm package: `@ddkits/ai-model-builder-core-private@1.4.32`
-* backend image: `ghcr.io/ddkits/ai-model-builder-backend:1.4.32`
-* frontend image: `ghcr.io/ddkits/ai-model-builder-frontend:1.4.32`
+* npm package: `@ddkits/ai-model-builder-core-private@1.4.33`
+* backend image: `ghcr.io/ddkits/ai-model-builder-backend:1.4.33`
+* frontend image: `ghcr.io/ddkits/ai-model-builder-frontend:1.4.33`
 
 These identifiers are install references. They do not include application
 source or internal release instructions.
